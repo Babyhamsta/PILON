@@ -72,15 +72,23 @@
 ---
 
 ### H2: Signed / Unconstrained Composition Weights + Higher Composition LR
-- **Branch:** `exp/h2-signed-composition-weights`
-- **Status:** `TODO`
+- **Branch:** `exp/h2-signed-composition-weights` *(archived, not merged)*
+- **Status:** `DONE (Negative — Archived on exp/h2-signed-composition-weights)`
 - **Why Dense Can't Do This:** Dense layers store independent full matrices with no shared basis; PILON shares a bank across layers, so softmax weights ($w_i \ge 0, \sum w_i = 1$) restrict every layer to the **convex hull** of the bank (forcing duplicate negated primitives).
 - **Design:**
-  1. Add signed / unconstrained top-k composition mode (e.g., `L1`-normalized signed weights or learned magnitude × `tanh` sign over selected `top_k` primitives).
-  2. Raise composition LR (`--comp-lr-mult 5.0` to `10.0`) so layers genuinely specialize (`primitive_entropy` drops meaningfully below $\ln P$).
+  1. Add signed top-k composition mode (`softmax * tanh(sign_logits)` with balanced layer-specific `±1.5` initialization).
+  2. Raise composition LR (`--comp-lr-mult 10.0`) so layers genuinely specialize (`primitive_entropy` drops meaningfully below $\ln P$).
 - **Success Metric:**
-  - Signed `top_k=4` (**<50% dense FFN FLOPs**) matches or beats softmax `top_k=8` on matched 50M–100M token runs (val loss + zero-shot scores).
-- **Experiment Log:** *(pending)*
+  - Signed `top_k=4` (**<50% dense FFN FLOPs**) matches or beats softmax `top_k=8` on matched 50M–100M token runs (**FAIL**).
+- **Experiment Log (50M tokens, `1,525` steps, `seed=42`, `data/fineweb-edu-bin`, `bf16`, RTX 4070):**
+  - **Verification:** `verify_fixes.py` `17/17 PASS`, `verify_optimizations.py` `7/7 PASS`, `verify_h2.py` `7/7 PASS` (`0` graph breaks, folded signed parity `7.88e-05`).
+  | Run | Wall Clock | Steady tok/s | Peak VRAM | Final Entropy | Step 1,524 `val_loss / PPL` | HellaSwag (`acc_norm` / raw) | ARC-Easy (`acc_norm` / raw) | PIQA (`acc_norm` / raw) | LAMBADA (`ppl`) | Folded Prefill / Decode |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+  | `h2_baseline_softmax_k8` (`top_k=8`, softmax) | `12.9m` | `67,660` | `3.06 GB` | `3.8709` | **`5.3434 / 209.22`** | **`30.0%`** / `32.0%` | `30.0%` / `30.5%` | `49.5%` / `52.5%` | `322,345.6` | `98,115 / 57.9` |
+  | `h2_signed_k4` (`top_k=4`, signed, `comp_lr 10x`) | `12.7m` | `69,027` *(71.7k peak)* | `2.96 GB` | `3.7831` | `5.4128 / 224.25` (`+0.069`) | `27.0%` / `30.0%` | `29.0%` / `28.5%` | `48.5%` / `53.0%` | `371,756.3` | `98,414 / 57.3` |
+  | `h2_signed_k8` (`top_k=8`, signed, `comp_lr 10x`) | `13.7m` | `66,668` | `3.06 GB` | `3.7715` | `5.3570 / 212.09` (`+0.014`) | `27.5%` / `32.5%` | `30.5%` / `30.0%` | `49.5%` / `54.0%` | `348,765.2` | `98,664 / 59.1` |
+  - **Takeaway:** Higher `comp_lr_mult=10.0` + signed weights genuinely broke uniform entropy (`3.871 → 3.772`), but because ternary primitive `A`/`B` factors already carry unconstrained signs, adding `tanh(sign_logits)` did not beat softmax at matched `k=8` (`+0.014` loss), and `signed k=4` could not offset halving active rank (`192` vs `384`).
+  - **Bonus finding:** `--phase1-frac 0.0 --phase2-frac 0.0` dropped straight into Phase 3's reduced LR multipliers (`0.25x` prim / `0.5x` base), which is why all 3 runs finished at `~5.34–5.41` vs `48m_pilon_native`'s `4.8975` at step 1,500. H3 adds `--no-phase-lr-decay` so cosine LR runs at full strength.
 
 ---
 
