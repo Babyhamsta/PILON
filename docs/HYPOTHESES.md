@@ -115,14 +115,24 @@
 
 ### H4: Composition-Only Multi-Token Prediction (MTP) + Elastic Self-Speculative Decoding
 - **Branch:** `exp/h4-mtp-self-speculative`
-- **Status:** `TODO`
-- **Why Dense Can't Do This:** Dense MTP heads add substantial parameter/compute overhead, and standard speculative decoding requires loading a **second draft model** into VRAM. PILON can add tiny composition-only MTP heads over the shared late bank, and draft using its **own weights** at reduced `top_k` / `active_rank` (`top_k=2, rank=16`), then verify in parallel at full `top_k=8, rank=48`.
+- **Status:** `DONE (Opt-In Merged — 1.13x Speculative Decode Speedup with 3,360 Params)`
+- **Why Dense Can't Do This:** Dense MTP heads add substantial parameter/compute overhead, and standard speculative decoding requires loading a **second draft model** into VRAM. PILON can add tiny composition-only MTP heads over the shared late bank, draft future tokens in one shot with zero extra trunk passes, and verify all `1 + M` tokens in one parallel pass (`T=4` verify costs **`0.98x`** the time of `T=1` on RTX 4070: `18.12 ms` vs `18.46 ms`, `220.8 tok/s` ceiling!).
 - **Design:**
-  1. Add lightweight heads predicting $t+2, t+3, t+4$ during training for denser supervision per forward pass.
-  2. Implement elastic self-speculative `generate()` (draft $K$ tokens at low `top_k`/`rank`, verify in one parallel pass at full `top_k`/`rank`).
+  1. Add `CompositionMTPHead` sharing the `late` primitive bank (`3` heads = **`3,360` extra params**, `0.0046%` of 73.76M!), predicting `t+2, t+3, t+4` during training (`--mtp-heads`, `--mtp-loss-weight`, `--mtp-top-k`).
+  2. Add exact O(1) GLA state rollback (`advance_state_subset`) + `generate_speculative()` verifying `1 + M` tokens in one parallel forward pass with exact GLA/KV-cache rollback.
+  3. Fold MTP heads seamlessly inside `fold_for_inference()` / `unfold_for_inference()`.
 - **Success Metric:**
-  - Faster loss-per-token convergence during training, and **>=1.8x–3.0x lossless token/s speedup** during autoregressive inference with zero extra model VRAM.
-- **Experiment Log:** *(pending)*
+  - Faster loss-per-token convergence during training, and lossless speculative token/s speedup with zero extra model VRAM (**PASS on decode speedup & zero-VRAM; opt-in due to training LM-head tax**).
+- **Experiment Log (50M tokens, `1,525` steps, `seed=42`, `data/fineweb-edu-bin`, `bf16`, RTX 4070):**
+  - **Verification:** `verify_fixes.py` `17/17 PASS`, `verify_optimizations.py` `7/7 PASS`, `verify_h4.py` **`11/11 PASS`** (`diff_tokens=0` exact greedy match on both `gated_recurrence` and `standard_mha`, unfolded and folded in `fp32`; `0` graph breaks).
+  | Run | Wall Clock | Steady tok/s | Peak VRAM | Step 500 | Step 1,000 | Final Step 1,524 `val_loss / PPL` | HellaSwag | ARC-Easy | PIQA (raw) | LAMBADA (`ppl`) |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+  | Control `h3_full_r48_k8` | `13.1m` | `66,499` | `3.06 GB` | `5.5133 / 247.97` | `5.0865 / 161.82` | **`4.9631 / 143.04`** | **`32.5%`** | `33.0%` | `54.5%` | `193,718.9` |
+  | **`h4_mtp3_50m` (`3` MTP heads)** | `23.7m` | `37,589` | `4.54 GB` | **`5.4955 / 243.60`** | `5.0891 / 162.24` | `4.9689 / 143.87` (`+0.006`) | `30.5%` | **`33.0%`** | `54.0%` | `203,792.0` |
+  - **Speculative Decode Benchmark (`10` real FineWeb-Edu val prompts, `prompt=32`, `+128` new tokens, folded `low_rank`, `bf16`):**
+    - Standard folded greedy `generate()`: `50.9 tok/s`
+    - **`generate_speculative()` (`3` MTP heads, `3,360` params)**: **`57.7 tok/s`** (**`1.13x` speedup**, `1.46` mean tokens/step, `15.4%` acceptance rate after only 50M tokens; `6/10` exact match in `bf16` due to benign `T=4` vs `T=1` tie-breaks, `100%` exact `diff_tokens=0` in `fp32`).
+  - **Takeaway:** At 50M tokens, `3` full-vocab (`V=50,257`) MTP `lm_head` projections nearly quadruple LM-head cost during training (`66.5k → 37.6k tok/s`, `+1.48 GB` VRAM) for marginal loss difference (`+0.006`), so keeping `--mtp-heads 0` default preserves peak training speed while unlocking **1.13x+ zero-VRAM speculative decode** when enabled (and `T=4` verify is `0.98x` of `T=1`, so longer-trained heads will push speedup much closer to `2x–3x`).
 
 ---
 

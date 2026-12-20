@@ -137,6 +137,11 @@ class ModelConfig:
     enable_early_exit: bool = False
     exit_threshold: float = 0.5
 
+    # H4: Composition-only Multi-Token Prediction (MTP) heads (0 = disabled)
+    mtp_n_heads: int = 0
+    mtp_loss_weight: float = 0.3
+    mtp_top_k: int = 4
+
     def get_baseline_config(self) -> "ModelConfig":
         """Return a copy with standard FFN (and matching dense attention) for baseline comparison."""
         import copy

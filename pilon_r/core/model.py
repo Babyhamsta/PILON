@@ -230,6 +230,56 @@ class MultiHeadAttention(nn.Module):
         return out
 
 
+class CompositionMTPHead(nn.Module):
+    """Lightweight composition-only Multi-Token Prediction head (H4).
+
+    Reuses the model's late shared primitive bank and adds only per-head
+    normalization + composition weights (~1k params/head).
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        d_ff: int,
+        layer_idx: int,
+        primitive_banks: BandPrimitiveBanks,
+        n_primitives: int,
+        top_k: int = 4,
+        dropout: float = 0.0,
+        activation: str = "gelu",
+        norm_type: str = "rmsnorm",
+        temperature: float = 1.0,
+        forward_fast_mode: str = "auto",
+        forward_fast_min_topk: Optional[int] = None,
+        use_subln: bool = False,
+    ):
+        super().__init__()
+        self.norm = RMSNorm(d_model) if norm_type == "rmsnorm" else nn.LayerNorm(d_model)
+        self.ffn = CompositionalFFN(
+            d_model=d_model,
+            d_ff=d_ff,
+            layer_idx=layer_idx,
+            primitive_banks=primitive_banks,
+            n_primitives=n_primitives,
+            top_k=top_k,
+            dropout=dropout,
+            activation=activation,
+            temperature=temperature,
+            forward_fast_mode=forward_fast_mode,
+            forward_fast_min_topk=forward_fast_min_topk,
+            use_subln=use_subln,
+        )
+
+    def forward(self, h: torch.Tensor) -> torch.Tensor:
+        return h + self.ffn(self.norm(h))
+
+    def fold_for_inference(self, mode: str = "auto") -> bool:
+        return self.ffn.fold_for_inference(mode=mode)
+
+    def unfold_for_inference(self) -> None:
+        self.ffn.unfold_for_inference()
+
+
 class TransformerBlock(nn.Module):
     """
     Single transformer block with attention and FFN.
@@ -622,6 +672,34 @@ class PILONTransformer(nn.Module):
         self.lm_head = nn.Linear(config.d_model, config.vocab_size, bias=False)
         self.lm_head.weight = self.token_embedding.weight  # Weight tying
 
+        # H4: Optional composition-only Multi-Token Prediction heads sharing the late bank
+        self.mtp_heads: Optional[nn.ModuleList] = None
+        if (
+            getattr(config, "mtp_n_heads", 0) > 0
+            and config.ffn_type == "compositional"
+            and self.primitive_banks is not None
+        ):
+            pc_m = config.primitive_config
+            mtp_k = max(1, min(pc_m.n_primitives, int(getattr(config, "mtp_top_k", 4))))
+            self.mtp_heads = nn.ModuleList([
+                CompositionMTPHead(
+                    d_model=config.d_model,
+                    d_ff=config.d_ff,
+                    layer_idx=config.n_layers - 1,
+                    primitive_banks=self.primitive_banks,
+                    n_primitives=pc_m.n_primitives,
+                    top_k=mtp_k,
+                    dropout=config.dropout,
+                    activation=activation_str,
+                    norm_type=config.norm_type,
+                    temperature=pc_m.temperature,
+                    forward_fast_mode=pc_m.forward_fast_mode,
+                    forward_fast_min_topk=pc_m.forward_fast_min_topk,
+                    use_subln=use_subln,
+                )
+                for _ in range(int(config.mtp_n_heads))
+            ])
+
         self._init_weights()
 
     def _init_weights(self):
@@ -639,6 +717,7 @@ class PILONTransformer(nn.Module):
         use_cache: bool = False,
         past_len_override: Optional[int] = None,
         return_logits: bool = True,
+        return_hidden: bool = False,
     ) -> Dict[str, torch.Tensor]:
         """
         Forward pass.
@@ -710,11 +789,11 @@ class PILONTransformer(nn.Module):
                     exit_confidences.append(layer_exit_conf)
 
         # Final norm
-        x = self.final_norm(x)
+        h_final = self.final_norm(x)
 
         # LM head + optional loss (skip full logits materialization & contiguous copy when return_logits=False)
         if labels is not None and not return_logits:
-            shift_x = x[:, :-1, :].reshape(-1, x.size(-1))
+            shift_x = h_final[:, :-1, :].reshape(-1, h_final.size(-1))
             shift_logits = self.lm_head(shift_x)
             shift_labels = labels[:, 1:].reshape(-1)
             loss = F.cross_entropy(
@@ -724,9 +803,11 @@ class PILONTransformer(nn.Module):
             )
             output = {"loss": loss}
         else:
-            logits = self.lm_head(x)
+            logits = self.lm_head(h_final)
             output = {"logits": logits}
 
+        if return_hidden:
+            output["hidden_states"] = h_final
         if use_cache:
             output["past_key_values"] = present_key_values
         if self.training and exit_confidences:
@@ -749,6 +830,22 @@ class PILONTransformer(nn.Module):
                 ignore_index=-100
             )
             output["loss"] = loss
+
+        # H4: Multi-Token Prediction auxiliary loss (head m predicts t + m + 2)
+        if labels is not None and self.mtp_heads is not None and self.training:
+            h_m = h_final
+            mtp_losses = []
+            for m_idx, head in enumerate(self.mtp_heads):
+                h_m = head(h_m)
+                offset = m_idx + 2
+                if seq_len > offset:
+                    mtp_logits = self.lm_head(h_m[:, :-offset, :].reshape(-1, h_m.size(-1)))
+                    mtp_targets = labels[:, offset:].reshape(-1)
+                    mtp_losses.append(
+                        F.cross_entropy(mtp_logits, mtp_targets, ignore_index=-100)
+                    )
+            if mtp_losses:
+                output["mtp_loss"] = sum(mtp_losses) / len(mtp_losses)
 
         return output
 
@@ -892,6 +989,171 @@ class PILONTransformer(nn.Module):
 
         return input_ids
 
+    @torch.inference_mode()
+    def generate_speculative(
+        self,
+        input_ids: torch.Tensor,
+        max_new_tokens: int = 128,
+        n_draft: Optional[int] = None,
+        precision: Optional[str] = None,
+    ) -> Tuple[torch.Tensor, Dict[str, Any]]:
+        """Lossless greedy elastic self-speculative decoding using composition-only MTP heads (H4).
+
+        Drafts `n_draft` future tokens directly from the model's last hidden state
+        via lightweight MTP heads (0 extra trunk passes), then verifies all `1 + n_draft`
+        tokens in ONE parallel forward pass with exact GLA/KV-cache rollback.
+        Currently supports batch_size == 1 (exact match to greedy `generate()`).
+        """
+        if self.mtp_heads is None or len(self.mtp_heads) == 0:
+            raise ValueError("generate_speculative requires mtp_heads (config.mtp_n_heads > 0)")
+        if input_ids.size(0) != 1:
+            raise ValueError("generate_speculative currently requires batch_size == 1")
+
+        was_training = self.training
+        self.eval()
+        device = input_ids.device
+
+        amp_dtype = None
+        if device.type == "cuda":
+            if precision is None:
+                amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+            else:
+                prec = precision.lower()
+                if prec == "bf16":
+                    amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+                elif prec == "fp16":
+                    amp_dtype = torch.float16
+
+        from contextlib import nullcontext
+        autocast_ctx = torch.autocast("cuda", dtype=amp_dtype) if amp_dtype is not None else nullcontext()
+
+        m_draft = len(self.mtp_heads) if n_draft is None else max(0, min(len(self.mtp_heads), int(n_draft)))
+        uses_recurrence = self._attn_uses_recurrence
+        orig_len = input_ids.size(1)
+        generated = 0
+        verify_steps = 0
+        total_drafted = 0
+        total_accepted = 0
+
+        try:
+            with autocast_ctx:
+                pre_out = self.forward(input_ids, use_cache=True, return_hidden=True)
+                past_kv = pre_out["past_key_values"]
+                h_last = pre_out["hidden_states"][:, -1:, :]
+                tok_0 = pre_out["logits"][:, -1, :].argmax(dim=-1, keepdim=True)
+                cur_pos = input_ids.size(1)
+
+                while generated < max_new_tokens:
+                    rem = max_new_tokens - generated
+                    if rem <= 1 or m_draft <= 0:
+                        input_ids = torch.cat([input_ids, tok_0], dim=1)
+                        generated += 1
+                        cur_pos += 1
+                        if generated >= max_new_tokens:
+                            break
+                        step_out = self.forward(
+                            tok_0,
+                            past_key_values=past_kv,
+                            use_cache=True,
+                            past_len_override=(cur_pos - 1) if uses_recurrence else None,
+                            return_hidden=True,
+                        )
+                        past_kv = step_out["past_key_values"]
+                        h_last = step_out["hidden_states"][:, -1:, :]
+                        tok_0 = step_out["logits"][:, -1, :].argmax(dim=-1, keepdim=True)
+                        verify_steps += 1
+                        continue
+
+                    k_draft = min(m_draft, rem - 1)
+                    drafts = []
+                    h_m = h_last
+                    for hi in range(k_draft):
+                        h_m = self.mtp_heads[hi](h_m)
+                        drafts.append(self.lm_head(h_m[:, -1, :]).argmax(dim=-1, keepdim=True))
+                    cand = torch.cat([tok_0] + drafts, dim=1)  # (1, 1 + k_draft)
+                    k_cand = cand.size(1)
+
+                    prev_kv = list(past_kv)
+                    base_k_len = None
+                    for c in prev_kv:
+                        if isinstance(c, tuple):
+                            base_k_len = c[0].size(2)
+                            break
+
+                    for layer in self.layers:
+                        if hasattr(layer.attention, "_save_verify_kvg"):
+                            layer.attention._save_verify_kvg = True
+                    try:
+                        ver_out = self.forward(
+                            cand,
+                            past_key_values=past_kv,
+                            use_cache=True,
+                            past_len_override=cur_pos if uses_recurrence else None,
+                            return_hidden=True,
+                        )
+                    finally:
+                        for layer in self.layers:
+                            if hasattr(layer.attention, "_save_verify_kvg"):
+                                layer.attention._save_verify_kvg = False
+
+                    new_kv = ver_out["past_key_values"]
+                    ver_preds = ver_out["logits"].argmax(dim=-1)  # (1, k_cand)
+                    ver_hidden = ver_out["hidden_states"]  # (1, k_cand, D)
+
+                    # Longest matching prefix: ver_preds[0, j] predicts cand[0, j+1]
+                    n_accept = 0
+                    while n_accept < k_draft and int(ver_preds[0, n_accept].item()) == int(cand[0, n_accept + 1].item()):
+                        n_accept += 1
+
+                    n_emit = 1 + n_accept
+                    emitted = cand[:, :n_emit]
+                    input_ids = torch.cat([input_ids, emitted], dim=1)
+                    generated += n_emit
+                    cur_pos += n_emit
+                    verify_steps += 1
+                    total_drafted += k_draft
+                    total_accepted += n_accept
+
+                    next_tok_0 = ver_preds[:, n_accept : n_accept + 1]
+                    next_h_last = ver_hidden[:, n_accept : n_accept + 1, :]
+
+                    if n_accept == k_draft:
+                        past_kv = new_kv
+                    else:
+                        rolled = []
+                        for i, c in enumerate(prev_kv):
+                            if isinstance(c, tuple):
+                                keep = base_k_len + n_emit
+                                rolled.append((new_kv[i][0][:, :, :keep, :], new_kv[i][1][:, :, :keep, :]))
+                            elif hasattr(self.layers[i].attention, "advance_state_subset"):
+                                rolled.append(self.layers[i].attention.advance_state_subset(c, n_emit))
+                            else:
+                                rolled.append(new_kv[i])
+                        past_kv = rolled
+
+                    tok_0 = next_tok_0
+                    h_last = next_h_last
+        finally:
+            for layer in self.layers:
+                if hasattr(layer.attention, "_save_verify_kvg"):
+                    layer.attention._save_verify_kvg = False
+                    layer.attention._last_verify_kvg = None
+            if was_training:
+                self.train()
+
+        if input_ids.size(1) > orig_len + max_new_tokens:
+            input_ids = input_ids[:, : orig_len + max_new_tokens]
+
+        stats = {
+            "generated_tokens": generated,
+            "verify_steps": verify_steps,
+            "total_drafted": total_drafted,
+            "total_accepted": total_accepted,
+            "mean_tokens_per_step": generated / max(1, verify_steps),
+            "acceptance_rate": total_accepted / max(1, total_drafted),
+        }
+        return input_ids, stats
+
     def update_caches(self) -> None:
         """
         Update caches for all layers (e.g. top-k indices).
@@ -1010,20 +1272,26 @@ class PILONTransformer(nn.Module):
         }
 
     def fold_for_inference(self, mode: str = "auto") -> int:
-        """Offline-fold static compositional FFN layers for fast inference."""
+        """Offline-fold static compositional FFN layers (and MTP heads) for fast inference."""
         self.eval()
         n_folded = 0
         for layer in self.layers:
             if hasattr(layer.ffn, "fold_for_inference"):
                 if layer.ffn.fold_for_inference(mode=mode):
                     n_folded += 1
+        if self.mtp_heads is not None:
+            for head in self.mtp_heads:
+                head.fold_for_inference(mode=mode)
         return n_folded
 
     def unfold_for_inference(self) -> None:
-        """Clear offline-folded inference weights from all FFN layers."""
+        """Clear offline-folded inference weights from all FFN layers (and MTP heads)."""
         for layer in self.layers:
             if hasattr(layer.ffn, "unfold_for_inference"):
                 layer.ffn.unfold_for_inference()
+        if self.mtp_heads is not None:
+            for head in self.mtp_heads:
+                head.unfold_for_inference()
 
     def is_moe_model(self) -> bool:
         """Check if this model uses MoE."""
@@ -1096,6 +1364,15 @@ class PILONTransformer(nn.Module):
             counts["expert_compositions"] = expert_params
         if exit_gate_params > 0:
             counts["exit_gates"] = exit_gate_params
+        if self.mtp_heads is not None:
+            mtp_params = 0
+            for head in self.mtp_heads:
+                mtp_params += sum(p.numel() for p in head.norm.parameters())
+                mtp_params += sum(p.numel() for p in head.ffn.composition_weights.parameters())
+                if getattr(head.ffn, "subln", None) is not None:
+                    mtp_params += sum(p.numel() for p in head.ffn.subln.parameters())
+            if mtp_params > 0:
+                counts["mtp_heads"] = mtp_params
 
         counts["total"] = sum(p.numel() for p in self.parameters())
         return counts
