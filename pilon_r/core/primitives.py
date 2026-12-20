@@ -242,6 +242,23 @@ class PrimitiveBank(nn.Module):
         self._B_q_cache = None
         self._q_cache_valid = False
 
+    @torch.no_grad()
+    def zero_init_inactive_rank(self, start_rank: int) -> None:
+        """Zero-initialize B slices (and reset latent affine) for rank >= start_rank.
+
+        Enables exact function-preserving progressive rank growth (H3):
+        A slices remain orthogonal QR-initialized so gradients immediately flow
+        into newly activated B slices with zero forward shock (including under
+        ternary quantization, where (0 / scale).round() == 0 and STE passes grads).
+        """
+        r = int(max(0, min(self.rank, start_rank)))
+        if r >= self.rank:
+            return
+        self.B[:, r:, :].zero_()
+        self.latent_scale[r:].fill_(1.0)
+        self.latent_bias[r:].zero_()
+        self.invalidate_q_cache()
+
     # ------------------------------------------------------------------
     # Ternary quantization helpers (no-ops when self.ternary is False)
     # ------------------------------------------------------------------
@@ -1017,6 +1034,13 @@ class BandPrimitiveBanks(nn.Module):
     def get_band_name(self, layer_idx: int) -> str:
         """Get band name for a layer."""
         return self.layer_to_band[layer_idx]
+
+    @torch.no_grad()
+    def zero_init_inactive_rank(self, start_rank: int) -> None:
+        """Zero-initialize inactive rank slices across all fc1 and fc2 banks."""
+        for bank in list(self.fc1_banks.values()) + list(self.fc2_banks.values()):
+            if hasattr(bank, "zero_init_inactive_rank"):
+                bank.zero_init_inactive_rank(start_rank)
 
     def parameter_count(self) -> Dict[str, int]:
         """Count parameters by bank."""

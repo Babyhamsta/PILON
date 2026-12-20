@@ -628,3 +628,15 @@ class TieredPrimitiveBank(nn.Module):
     def parameter_count(self) -> int:
         """Total parameters (hot + warm) in this bank."""
         return self.n_primitives * (self.d_in * self.rank + self.rank * self.d_out) + 2 * self.rank
+
+    @torch.no_grad()
+    def zero_init_inactive_rank(self, start_rank: int) -> None:
+        """Zero-initialize B_hot/B_warm slices (and latent affine) for rank >= start_rank."""
+        r = int(max(0, min(self.rank, start_rank)))
+        if r >= self.rank:
+            return
+        self.B_hot[:, r:, :].zero_()
+        if self.B_warm.numel() > 0:
+            self.B_warm[:, r:, :].zero_()
+        self.latent_scale[r:].fill_(1.0)
+        self.latent_bias[r:].zero_()

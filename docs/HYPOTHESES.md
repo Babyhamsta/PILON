@@ -94,14 +94,22 @@
 
 ### H3: Progressive Rank & Top-k Growth ("PILON Growth")
 - **Branch:** `exp/h3-pilon-growth`
-- **Status:** `TODO`
+- **Status:** `DONE (Growth Negative at 48M; --no-phase-lr-decay Major Win Merged)`
 - **Why Dense Can't Do This:** Dense `(d_model, d_ff)` matrices have fixed width/compute from step 0. PILON's explicit low-rank factorization allows **exact function-preserving growth** by zero-initializing newly activated rank slices / primitives.
 - **Design:**
-  1. Start training at tiny active compute (`rank=16, top_k=4` ≈ 15% of dense FFN FLOPs).
-  2. Grow smoothly in discrete `torch.compile`-friendly stages: `(r=16, k=4) -> (r=32, k=6) -> (r=48, k=8)` with zero-initialized new slices and optimizer-state safety.
+  1. Start training at tiny active compute (`rank=16, top_k=4`).
+  2. Grow smoothly in discrete `torch.compile`-friendly stages: `(r=16, k=4) -> (r=32, k=6) -> (r=48, k=8)` with zero-initialized `B` slices (`zero_init_inactive_rank`, exact zero forward shock even under ternary quantization).
+  3. Add `--no-phase-lr-decay` (keep LR multipliers at `1.0` across phases so cosine controls LR directly) and `--discrete-topk-buckets`.
 - **Success Metric:**
-  - Matches full-size `(r=48, k=8)` final val loss & zero-shot accuracy in **>=1.5x–2.5x less wall-clock training time**.
-- **Experiment Log:** *(pending)*
+  - Matches full-size `(r=48, k=8)` final val loss & zero-shot accuracy in **>=1.5x–2.5x less wall-clock training time** (**FAIL at 48M**; `--no-phase-lr-decay` delivered a huge convergence win).
+- **Experiment Log (50M tokens, `1,525` steps, `seed=42`, `data/fineweb-edu-bin`, `bf16`, RTX 4070):**
+  - **Verification:** `verify_fixes.py` `17/17 PASS`, `verify_optimizations.py` `7/7 PASS`, `verify_h3.py` `7/7 PASS` (`d32=8.94e-08, d48=5.96e-08` zero-shock ternary expansion, `0` graph breaks at `16:4`, `32:6`, `48:8`).
+  | Run | Wall Clock | Steady tok/s | Peak VRAM | Step 500 | Step 1,000 | Final Step 1,524 `val_loss / PPL` | HellaSwag (`acc_norm`/raw) | ARC-Easy (`acc_norm`/raw) | PIQA (`acc_norm`/raw) | LAMBADA (`ppl`) |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+  | *(Ref: H2 `baseline_softmax_k8` w/ phase decay)* | `12.9m` | `67,660` | `3.06 GB` | `5.8805 / 357.98` | `5.4609 / 235.32` | `5.3434 / 209.22` | `30.0% / 32.0%` | `30.0% / 30.5%` | `49.5% / 52.5%` | `322,345.6` |
+  | **`h3_full_r48_k8` (`--no-phase-lr-decay`)** | **`13.1m`** | `66,499` | `3.06 GB` | **`5.5133 / 247.97`** | **`5.0865 / 161.82`** | **`4.9631 / 143.04`** | **`32.5% / 32.5%`** | **`33.0% / 33.0%`** | `49.0% / 54.5%` | `193,718.9` |
+  | `h3_growth_16_32_48` (`16:4→32:6→48:8`) | `19.0m` *(incl. ~6.2m recompiles)* | `75.2k → 69.7k → 66.3k` | `2.91→2.98→3.07 GB` | `5.5902 / 267.79` | `5.1616 / 174.44` | `5.0328 / 153.37` (`+0.070`) | `29.5% / 33.0%` | `31.0% / 30.5%` | `48.0% / 54.5%` | `206,994.2` |
+  - **Takeaway:** At 48M, GLA + LM head + optimizer dominate wall time, so FFN rank growth only boosts raw step throughput by `+5%–13%` (outweighed by `~6.2m` of 2 stage recompiles) and loses `-0.070` loss. Keeping `--pilon-growth` cleanly opt-in (potentially useful at 360M–1B where FFN dominates). Meanwhile, **`--no-phase-lr-decay` gave a massive `-0.380` loss / `-66.2` PPL win** in the exact same **13.1 min**, matching/beating our 100M-token `48m_pilon_native` HellaSwag (`32.5%` vs `31.5%`) and ARC-Easy (`33.0%` vs `33.0%`) in half the tokens and beating old Dense-48M at step 3,000 (`5.0592`).
 
 ---
 

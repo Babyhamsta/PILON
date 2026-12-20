@@ -169,7 +169,8 @@ def get_runtime_top_k(
     phase1_frac: float,
     phase2_frac: float,
     phase1_sparse: bool = False,
-    phase1_top_k: Optional[int] = None
+    phase1_top_k: Optional[int] = None,
+    discrete_buckets: bool = False,
 ) -> Optional[int]:
     phase1_end = int(total_steps * phase1_frac)
     phase2_end = int(total_steps * phase2_frac)
@@ -187,6 +188,16 @@ def get_runtime_top_k(
             start_k = phase1_top_k or top_k_final
         start_k = int(max(1, min(n_primitives, start_k)))
 
+        if discrete_buckets:
+            mid_k = int(top_k_mid) if top_k_mid is not None else int(round(0.5 * (start_k + top_k_final)))
+            mid_k = max(1, min(n_primitives, mid_k))
+            frac = (step - phase1_end) / float(max(1, phase2_end - phase1_end))
+            if frac < 1.0 / 3.0:
+                return start_k
+            if frac < 2.0 / 3.0:
+                return mid_k
+            return int(max(1, min(n_primitives, top_k_final)))
+
         if top_k_mid is not None:
             phase2_mid = phase1_end + max(1, (phase2_end - phase1_end) // 2)
             if step <= phase2_mid:
@@ -199,6 +210,36 @@ def get_runtime_top_k(
         return int(max(1, min(n_primitives, round(top_k))))
 
     return int(max(1, min(n_primitives, top_k_final)))
+
+
+def parse_growth_stages(spec: str, max_rank: int, max_prims: int) -> List[Tuple[int, int]]:
+    """Parse 'rank:top_k,rank:top_k,...' into validated progressive growth stages."""
+    stages: List[Tuple[int, int]] = []
+    for tok in spec.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        if ":" not in tok:
+            raise ValueError(f"Invalid growth stage '{tok}'. Expected format 'rank:top_k'.")
+        r_str, k_str = tok.split(":", 1)
+        r = max(1, min(int(max_rank), int(r_str.strip())))
+        k = max(1, min(int(max_prims), int(k_str.strip())))
+        stages.append((r, k))
+    if not stages:
+        raise ValueError(f"No valid growth stages parsed from '{spec}'.")
+    return stages
+
+
+def get_growth_stage(step: int, total_steps: int, stages: List[Tuple[int, int]]) -> Tuple[int, int, int]:
+    """Map training step to discrete (stage_idx, active_rank, top_k)."""
+    n_stages = len(stages)
+    if n_stages == 1 or total_steps <= 1:
+        r, k = stages[-1]
+        return n_stages - 1, r, k
+    frac = step / float(max(1, total_steps))
+    stage_idx = min(n_stages - 1, int(frac * n_stages))
+    r, k = stages[stage_idx]
+    return stage_idx, r, k
 
 
 def get_runtime_seq_len(
@@ -1165,6 +1206,24 @@ def train_v2(args: argparse.Namespace) -> None:
         device = "cpu"
     model.to(device)
 
+    # H3: Function-preserving progressive rank & top-k growth
+    growth_stages: Optional[List[Tuple[int, int]]] = None
+    if getattr(args, "pilon_growth", False) and is_compositional:
+        pc_g = model_config.primitive_config
+        growth_stages = parse_growth_stages(
+            getattr(args, "growth_stages", "16:4,32:6,48:8"),
+            max_rank=pc_g.rank,
+            max_prims=pc_g.n_primitives,
+        )
+        if args.resume is None and getattr(model, "primitive_banks", None) is not None:
+            model.primitive_banks.zero_init_inactive_rank(growth_stages[0][0])
+            logger.info(
+                f"PILON Growth enabled: stages={growth_stages} "
+                f"(zero-init inactive B slices for rank >= {growth_stages[0][0]})"
+            )
+        else:
+            logger.info(f"PILON Growth resumed: stages={growth_stages}")
+
     # Phase B.5c: Post-hoc gate training mode
     if getattr(args, "train_exit_gates", False):
         if not model_config.enable_early_exit:
@@ -1471,6 +1530,7 @@ def train_v2(args: argparse.Namespace) -> None:
     is_compiled = args.compile and hasattr(model, "_orig_mod")
     recompile_phases = args.recompile_phases and is_compiled
     prev_phase = 0  # Will trigger initial phase setup on first step
+    prev_growth_stage = -1
 
     for step in range(start_step, train_config.total_steps):
         data_s = 0.0
@@ -1485,6 +1545,7 @@ def train_v2(args: argparse.Namespace) -> None:
         phase = get_phase(step, int(train_config.total_steps * phase1_frac), int(train_config.total_steps * phase2_frac))
         scaffold_alpha = get_scaffold_alpha(step, train_config.total_steps, phase1_frac, phase2_frac)
         active_rank = get_active_rank(step, train_config.total_steps, rank_start, rank_mid, rank_final, phase1_frac, phase2_frac)
+        discrete_topk = bool(getattr(args, "discrete_topk_buckets", False))
         runtime_top_k = get_runtime_top_k(
             step,
             train_config.total_steps,
@@ -1494,7 +1555,8 @@ def train_v2(args: argparse.Namespace) -> None:
             phase1_frac,
             phase2_frac,
             phase1_sparse=args.phase1_sparse,
-            phase1_top_k=args.phase1_top_k
+            phase1_top_k=args.phase1_top_k,
+            discrete_buckets=discrete_topk,
         )
         if is_moe:
             # Keep MoE routing sparse and stable unless explicitly changed in config.
@@ -1508,7 +1570,8 @@ def train_v2(args: argparse.Namespace) -> None:
             phase1_frac,
             phase2_frac,
             phase1_sparse=args.phase1_sparse,
-            phase1_top_k=args.phase1_top_k
+            phase1_top_k=args.phase1_top_k,
+            discrete_buckets=discrete_topk,
         )
         runtime_top_k_fc2 = get_runtime_top_k(
             step,
@@ -1519,8 +1582,24 @@ def train_v2(args: argparse.Namespace) -> None:
             phase1_frac,
             phase2_frac,
             phase1_sparse=args.phase1_sparse,
-            phase1_top_k=args.phase1_top_k
+            phase1_top_k=args.phase1_top_k,
+            discrete_buckets=discrete_topk,
         )
+
+        # H3: Override rank & top_k with discrete progressive growth stage
+        if growth_stages is not None and is_compositional:
+            g_idx, g_rank, g_k = get_growth_stage(step, train_config.total_steps, growth_stages)
+            active_rank = g_rank
+            if not is_moe:
+                runtime_top_k = g_k
+            runtime_top_k_fc1 = g_k
+            runtime_top_k_fc2 = g_k
+            if g_idx != prev_growth_stage:
+                logger.info(
+                    f"Step {step}: PILON Growth stage {prev_growth_stage} -> {g_idx} "
+                    f"(active_rank={g_rank}, top_k={g_k})"
+                )
+                prev_growth_stage = g_idx
 
         active_primitives = None
         if args.prims_start is not None or args.prims_mid is not None or args.prims_final is not None:
@@ -1624,8 +1703,16 @@ def train_v2(args: argparse.Namespace) -> None:
         base_lr = compute_base_lr(step, train_config)
         sparse_lr_mult = 1.0
         if is_compositional:
-            apply_phase_lrs_with_override(optimizer, base_lr, phase, comp_lr_mult,
-                                         freeze_primitives_phase2=freeze_primitives_phase2)
+            if getattr(args, "no_phase_lr_decay", False):
+                for group in optimizer.param_groups:
+                    lr_scale = float(group.get("lr_scale", 1.0))
+                    if group.get("name") == "composition" and comp_lr_mult is not None:
+                        group["lr"] = base_lr * lr_scale * comp_lr_mult
+                    else:
+                        group["lr"] = base_lr * lr_scale
+            else:
+                apply_phase_lrs_with_override(optimizer, base_lr, phase, comp_lr_mult,
+                                             freeze_primitives_phase2=freeze_primitives_phase2)
             sparse_lr_mult = compute_sparse_lr_multiplier(
                 is_moe=is_moe,
                 n_primitives=n_primitives,
@@ -1913,7 +2000,7 @@ def train_v2(args: argparse.Namespace) -> None:
                 muon_group_lr = None
                 for group in optimizer.param_groups:
                     gname = group.get("name")
-                    otype = group.get("opt_type")
+                    otype = group.get("optimizer_type") or group.get("opt_type")
                     if otype in ("muon_2d", "muon_row_sparse") and muon_group_lr is None:
                         muon_group_lr = float(group.get("lr", 0.0))
                     if gname == "primitives":
@@ -2252,6 +2339,15 @@ def main() -> None:
                         help="Steps to warm up sequence length in discrete buckets (0 = disabled)")
     parser.add_argument("--seq-len-start", type=int, default=None,
                         help="Starting sequence length during seq-len warmup")
+    # H3: Discrete PILON Growth & phase-free cosine LR
+    parser.add_argument("--pilon-growth", action="store_true",
+                        help="Enable discrete function-preserving progressive rank & top-k growth (H3)")
+    parser.add_argument("--growth-stages", type=str, default="16:4,32:6,48:8",
+                        help="Comma-separated rank:top_k stages for --pilon-growth")
+    parser.add_argument("--discrete-topk-buckets", action="store_true",
+                        help="Snap Phase 2 top_k to at most 3 discrete buckets to avoid per-step torch.compile recompiles")
+    parser.add_argument("--no-phase-lr-decay", action="store_true",
+                        help="Keep LR multipliers at 1.0 across phases so cosine schedule controls LR directly")
 
     args = parser.parse_args()
     args.tf32 = not args.no_tf32
