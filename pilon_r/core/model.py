@@ -638,6 +638,7 @@ class PILONTransformer(nn.Module):
         past_key_values: Optional[List] = None,
         use_cache: bool = False,
         past_len_override: Optional[int] = None,
+        return_logits: bool = True,
     ) -> Dict[str, torch.Tensor]:
         """
         Forward pass.
@@ -711,10 +712,21 @@ class PILONTransformer(nn.Module):
         # Final norm
         x = self.final_norm(x)
 
-        # LM head
-        logits = self.lm_head(x)
+        # LM head + optional loss (skip full logits materialization & contiguous copy when return_logits=False)
+        if labels is not None and not return_logits:
+            shift_x = x[:, :-1, :].reshape(-1, x.size(-1))
+            shift_logits = self.lm_head(shift_x)
+            shift_labels = labels[:, 1:].reshape(-1)
+            loss = F.cross_entropy(
+                shift_logits,
+                shift_labels,
+                ignore_index=-100,
+            )
+            output = {"loss": loss}
+        else:
+            logits = self.lm_head(x)
+            output = {"logits": logits}
 
-        output = {"logits": logits}
         if use_cache:
             output["past_key_values"] = present_key_values
         if self.training and exit_confidences:
@@ -726,8 +738,8 @@ class PILONTransformer(nn.Module):
         elif total_aux_loss != 0.0:
             output["aux_loss"] = total_aux_loss / max(1, len(self.layers))
 
-        # Compute loss if labels provided
-        if labels is not None:
+        # Compute loss if labels provided and full logits were materialized
+        if labels is not None and return_logits:
             # Shift for next-token prediction
             shift_logits = logits[:, :-1, :].contiguous()
             shift_labels = labels[:, 1:].contiguous()
@@ -996,6 +1008,22 @@ class PILONTransformer(nn.Module):
             "total_skips": total_skips,
             "total_tokens": total_tokens,
         }
+
+    def fold_for_inference(self, mode: str = "auto") -> int:
+        """Offline-fold static compositional FFN layers for fast inference."""
+        self.eval()
+        n_folded = 0
+        for layer in self.layers:
+            if hasattr(layer.ffn, "fold_for_inference"):
+                if layer.ffn.fold_for_inference(mode=mode):
+                    n_folded += 1
+        return n_folded
+
+    def unfold_for_inference(self) -> None:
+        """Clear offline-folded inference weights from all FFN layers."""
+        for layer in self.layers:
+            if hasattr(layer.ffn, "unfold_for_inference"):
+                layer.ffn.unfold_for_inference()
 
     def is_moe_model(self) -> bool:
         """Check if this model uses MoE."""

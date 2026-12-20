@@ -870,22 +870,39 @@ def unwrap_model(model: nn.Module) -> nn.Module:
 
 def ensure_msvc_env() -> bool:
     """
-    Ensure MSVC INCLUDE/LIB environment variables are set for torch.compile
+    Ensure MSVC INCLUDE/LIB/PATH environment variables are set for torch.compile
     C++ code generation (shape guards, cpp wrappers).
 
-    On Windows, cl.exe may be on PATH but without the include/lib paths that
-    vcvars64.bat would normally set. This function auto-detects and sets them.
+    On Windows, cl.exe may not be on PATH (e.g. VS 18 / 2022 Community), or may
+    lack the include/lib paths that vcvars64.bat sets. Auto-detects both.
 
     Returns True if environment was configured, False if MSVC was not found.
     """
-    # Skip if INCLUDE is already set (user ran vcvars64 or this was already called)
-    if os.environ.get("INCLUDE"):
+    import glob
+    import shutil
+
+    cl_path = shutil.which("cl")
+    # Skip if INCLUDE is already set AND cl.exe is already on PATH
+    if os.environ.get("INCLUDE") and cl_path is not None:
         return True
 
-    import shutil
-    cl_path = shutil.which("cl")
     if cl_path is None:
-        return False
+        patterns = [
+            "C:/Program Files/Microsoft Visual Studio/*/*/VC/Tools/MSVC/*/bin/Hostx64/x64/cl.exe",
+            "C:/Program Files (x86)/Microsoft Visual Studio/*/*/VC/Tools/MSVC/*/bin/Hostx64/x64/cl.exe",
+        ]
+        matches: List[str] = []
+        for pat in patterns:
+            matches.extend(glob.glob(pat))
+        if not matches:
+            return False
+        # Pick the newest MSVC toolchain version (lexicographically highest)
+        cl_path = sorted(matches, reverse=True)[0]
+        cl_bin_dir = os.path.dirname(cl_path)
+        os.environ["PATH"] = cl_bin_dir + os.pathsep + os.environ.get("PATH", "")
+
+    if os.environ.get("INCLUDE") and os.environ.get("LIB"):
+        return True
 
     # Discover MSVC version from cl.exe path
     # Expected: .../MSVC/<version>/bin/Hostx64/x64/cl.exe
@@ -1283,6 +1300,10 @@ def train_v2(args: argparse.Namespace) -> None:
             # Treat integer nn.Module attributes (e.g. runtime_step) as dynamic
             # so they don't trigger recompilation every step.
             torch._dynamo.config.allow_unspec_int_on_nn_module = True
+            # Raise cache limits so discrete seq-len buckets / phase changes never hit recompile_limit (8).
+            torch._dynamo.config.cache_size_limit = 64
+            if hasattr(torch._dynamo.config, "accumulated_cache_size_limit"):
+                torch._dynamo.config.accumulated_cache_size_limit = 256
             model = torch.compile(model)
             logger.info("Enabled torch.compile for model")
         except Exception as exc:
@@ -1563,6 +1584,9 @@ def train_v2(args: argparse.Namespace) -> None:
                     torch.cuda.empty_cache()  # Free fragmented VRAM before recompile
                     torch._dynamo.config.capture_scalar_outputs = True
                     torch._dynamo.config.allow_unspec_int_on_nn_module = True
+                    torch._dynamo.config.cache_size_limit = 64
+                    if hasattr(torch._dynamo.config, "accumulated_cache_size_limit"):
+                        torch._dynamo.config.accumulated_cache_size_limit = 256
                     if os.name == "nt":
                         ensure_msvc_env()
                     model = torch.compile(raw_model)
@@ -1686,8 +1710,9 @@ def train_v2(args: argparse.Namespace) -> None:
                 sync_if_cuda(device)
                 fwd_start = time.perf_counter()
             is_last_micro = (micro_idx == grad_accum_steps - 1)
+            need_logits = (teacher is not None and scaffold_alpha > 0.0) or (joint_exit_loss_weight > 0)
             with get_autocast_context(amp_dtype, device):
-                outputs = model(input_ids, labels=labels)
+                outputs = model(input_ids, labels=labels, return_logits=need_logits)
                 lm_loss = outputs["loss"]
                 total_loss = lm_loss
 
@@ -1883,12 +1908,25 @@ def train_v2(args: argparse.Namespace) -> None:
             # Compositional-specific metrics
             if is_compositional:
                 primitive_group_lr = None
+                primitive_fallback_lr = None
                 composition_group_lr = None
+                muon_group_lr = None
                 for group in optimizer.param_groups:
-                    if group.get("name") == "primitives":
-                        primitive_group_lr = float(group.get("lr", 0.0))
-                    elif group.get("name") == "composition":
+                    gname = group.get("name")
+                    otype = group.get("opt_type")
+                    if otype in ("muon_2d", "muon_row_sparse") and muon_group_lr is None:
+                        muon_group_lr = float(group.get("lr", 0.0))
+                    if gname == "primitives":
+                        has_3d = any(getattr(p, "ndim", 0) == 3 for p in group.get("params", ()))
+                        if otype == "muon_row_sparse" or has_3d:
+                            if primitive_group_lr is None:
+                                primitive_group_lr = float(group.get("lr", 0.0))
+                        elif primitive_fallback_lr is None:
+                            primitive_fallback_lr = float(group.get("lr", 0.0))
+                    elif gname == "composition":
                         composition_group_lr = float(group.get("lr", 0.0))
+                if primitive_group_lr is None:
+                    primitive_group_lr = primitive_fallback_lr
                 entropy_vals = raw_model.get_all_entropy()
                 mean_entropy = sum(entropy_vals.values()) / max(1, len(entropy_vals)) if entropy_vals else 0.0
 
@@ -1907,6 +1945,8 @@ def train_v2(args: argparse.Namespace) -> None:
                 })
                 if primitive_group_lr is not None:
                     log_dict["primitive_lr"] = primitive_group_lr
+                if muon_group_lr is not None:
+                    log_dict["muon_lr"] = muon_group_lr
                 if composition_group_lr is not None:
                     log_dict["composition_lr"] = composition_group_lr
 
@@ -1971,11 +2011,12 @@ def train_v2(args: argparse.Namespace) -> None:
             logger.metric(step, log_dict)
             metrics.add_train_loss(step, lm_loss_value)
 
-        # Eval (also run on final step so final_metrics.json isn't stale)
+        # Eval on raw_model (NOT compiled wrapper) so Dynamo never triggers grad_mode recompiles.
+        # Also run on final step so final_metrics.json isn't stale.
         if step % train_config.eval_every == 0 or step == train_config.total_steps - 1:
             val_loss = 0.0
             n_batches = 0
-            model.eval()
+            raw_model.eval()
             with torch.inference_mode():
                 for batch in val_loader:
                     if n_batches >= 50:
@@ -1983,10 +2024,10 @@ def train_v2(args: argparse.Namespace) -> None:
                     val_input = batch["input_ids"].to(device, non_blocking=True)
                     val_labels = batch["labels"].to(device, non_blocking=True)
                     with get_autocast_context(amp_dtype, device):
-                        out = model(val_input, labels=val_labels)
+                        out = raw_model(val_input, labels=val_labels, return_logits=False)
                         val_loss += out["loss"].item()
                     n_batches += 1
-            model.train()
+            raw_model.train()
             avg_val = val_loss / max(1, n_batches)
             val_ppl = math.exp(min(avg_val, 20.0))  # Clamp to avoid overflow
             metrics.add_val_loss(step, avg_val)

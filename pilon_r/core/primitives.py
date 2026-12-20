@@ -536,6 +536,91 @@ class PrimitiveBank(nn.Module):
         out_flat = self._rescale_output(out_flat, scale_A, scale_B, scale_x, Qb)
         return out_flat.view(batch, seq, self.d_out)
 
+    @torch.no_grad()
+    def compute_folded_weights(
+        self,
+        weights: torch.Tensor,
+        top_k: Optional[int] = None,
+        active_rank: Optional[int] = None,
+        active_primitives: Optional[int] = None,
+        mode: str = "auto",
+    ) -> Dict[str, object]:
+        """
+        Offline-fold a static primitive composition into contiguous low-rank
+        (or dense) linear weights matching `forward_topk_fused()` eval math.
+
+        Bakes `sqrt_w`, `latent_scale`, and `latent_bias` (plus ternary weight
+        quantization when enabled) so inference runs plain `F.linear` calls with
+        zero runtime topk/index_select/sqrt/latent-scale overhead.
+        """
+        if mode not in ("auto", "low_rank", "dense"):
+            raise ValueError(f"Unknown fold mode: {mode}. Use 'auto', 'low_rank', or 'dense'.")
+
+        active_n = self.n_primitives
+        if active_primitives is not None and active_primitives < self.n_primitives:
+            active_n = max(1, int(active_primitives))
+
+        w_sub = weights[:active_n]
+        if top_k is None or top_k >= active_n:
+            k = active_n
+            top_indices = torch.arange(active_n, device=self.A.device, dtype=torch.long)
+            tw_f = w_sub.float()
+            top_weights = tw_f / (tw_f.sum() + 1e-8) if active_n < self.n_primitives else tw_f
+        else:
+            k = max(1, int(top_k))
+            top_weights, top_indices = torch.topk(w_sub, k, sorted=False)
+            tw_f = top_weights.float()
+            top_weights = tw_f / (tw_f.sum() + 1e-8)
+
+        A_sel = self.A.index_select(0, top_indices)
+        B_sel = self.B.index_select(0, top_indices)
+        if self.ternary:
+            A_sel, B_sel, _, _ = self._quantize_weights(A_sel, B_sel)
+
+        if active_rank is not None:
+            rank = int(active_rank)
+            A_sel = A_sel[:, :, :rank]
+            B_sel = B_sel[:, :rank, :]
+            scale = self.latent_scale[:rank]
+            bias = self.latent_bias[:rank]
+        else:
+            rank = self.rank
+            scale = self.latent_scale
+            bias = self.latent_bias
+
+        out_dtype = A_sel.dtype
+        sqrt_w = torch.sqrt(top_weights + 1e-8)  # (k,) fp32
+        A_scaled = A_sel.float() * sqrt_w[:, None, None] * scale.float()[None, None, :]
+        B_scaled = B_sel.float() * sqrt_w[:, None, None]
+
+        A_cat = A_scaled.permute(1, 0, 2).contiguous().view(self.d_in, k * rank)
+        B_cat = B_scaled.contiguous().view(k * rank, self.d_out)
+        b_scaled = (bias.float().view(1, 1, rank) * sqrt_w.view(k, 1, 1)).reshape(1, k * rank)
+        b_out = (b_scaled @ B_cat).squeeze(0)
+
+        inner_dim = k * rank
+        use_low_rank = (mode == "low_rank") or (
+            mode == "auto" and inner_dim * (self.d_in + self.d_out) < self.d_in * self.d_out
+        )
+
+        folded: Dict[str, object] = {
+            "mode": "low_rank" if use_low_rank else "dense",
+            "ternary": bool(self.ternary),
+            "activation_bits": int(self.activation_bits),
+            "bias": b_out.to(dtype=out_dtype).detach().contiguous(),
+            "input_norm_weight": self.input_norm.weight.detach().clone() if self.ternary else None,
+            "input_norm_eps": float(self.input_norm.eps) if self.ternary else 1e-6,
+            "inner_dim": inner_dim,
+            "d_in": self.d_in,
+            "d_out": self.d_out,
+        }
+        if use_low_rank:
+            folded["A_weight"] = A_cat.t().to(dtype=out_dtype).detach().contiguous()
+            folded["B_weight"] = B_cat.t().to(dtype=out_dtype).detach().contiguous()
+        else:
+            folded["W_weight"] = (A_cat @ B_cat).t().to(dtype=out_dtype).detach().contiguous()
+        return folded
+
     def forward_sparse(
         self,
         x: torch.Tensor,

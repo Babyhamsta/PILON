@@ -451,6 +451,113 @@ def _extract_valid_token_mask(
     return valid.view(batch_size, seq_len, 1, 1)
 
 
+# Register zero-graph-break torch.library custom ops wrapping fla's chunk_gla
+# Triton kernels (fla decorates chunk_gla with @torch.compiler.disable).
+_CHUNK_GLA_CUSTOM_OP_AVAILABLE = False
+
+
+def _register_chunk_gla_custom_ops() -> bool:
+    if not (hasattr(torch, "library") and hasattr(torch.library, "custom_op")):
+        return False
+    if hasattr(getattr(torch.ops, "pilon", None), "chunk_gla_fwd_op"):
+        return True
+    try:
+        import triton as _triton
+        from fla.ops.gla.chunk import chunk_gla_fwd as _chunk_gla_fwd
+        from fla.ops.gla.chunk import chunk_gla_bwd as _chunk_gla_bwd
+    except Exception:
+        return False
+
+    @torch.library.custom_op("pilon::chunk_gla_fwd_op", mutates_args=())
+    def chunk_gla_fwd_op(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        scale: float,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        chunk_size = min(64, max(16, _triton.next_power_of_2(int(q.shape[1]))))
+        g_cumsum, A, _, _, o = _chunk_gla_fwd(
+            q=q.contiguous(),
+            k=k.contiguous(),
+            v=v.contiguous(),
+            g=g.contiguous(),
+            g_cumsum=None,
+            scale=scale,
+            initial_state=None,
+            output_final_state=False,
+            cu_seqlens=None,
+            chunk_size=chunk_size,
+            chunk_indices=None,
+        )
+        return o, A, g_cumsum
+
+    @chunk_gla_fwd_op.register_fake
+    def _(q, k, v, g, scale):
+        B, T, H, K = q.shape
+        if isinstance(T, int):
+            chunk_size = min(64, max(16, 1 << max(0, int(T) - 1).bit_length()))
+        else:
+            chunk_size = 64
+        o = torch.empty_like(v)
+        A = torch.empty((B, T, H, chunk_size), device=q.device, dtype=torch.float32)
+        g_cumsum = torch.empty((B, T, H, K), device=q.device, dtype=torch.float32)
+        return o, A, g_cumsum
+
+    @torch.library.custom_op("pilon::chunk_gla_bwd_op", mutates_args=())
+    def chunk_gla_bwd_op(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        A: torch.Tensor,
+        g_cumsum: torch.Tensor,
+        do: torch.Tensor,
+        scale: float,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        chunk_size = min(64, max(16, _triton.next_power_of_2(int(q.shape[1]))))
+        use_g_cumsum = g_cumsum if g.dtype == torch.float32 else None
+        use_g = None if g.dtype == torch.float32 else g.contiguous()
+        dq, dk, dv, dg, _ = _chunk_gla_bwd(
+            q=q.contiguous(),
+            k=k.contiguous(),
+            v=v.contiguous(),
+            g=use_g,
+            g_cumsum=use_g_cumsum,
+            scale=scale,
+            h=None,
+            A=A,
+            initial_state=None,
+            do=do.contiguous(),
+            dht=None,
+            cu_seqlens=None,
+            chunk_size=chunk_size,
+            chunk_indices=None,
+        )
+        return dq.to(q.dtype), dk.to(k.dtype), dv.to(v.dtype), dg.to(g.dtype)
+
+    @chunk_gla_bwd_op.register_fake
+    def _(q, k, v, g, A, g_cumsum, do, scale):
+        return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v), torch.empty_like(g)
+
+    def _setup_ctx(ctx, inputs, output):
+        q, k, v, g, scale = inputs
+        _, A, g_cumsum = output
+        ctx.save_for_backward(q, k, v, g, A, g_cumsum)
+        ctx.scale = scale
+
+    def _bwd(ctx, do, dA, dg_cumsum):
+        q, k, v, g, A, g_cumsum = ctx.saved_tensors
+        dq, dk, dv, dg = chunk_gla_bwd_op(q, k, v, g, A, g_cumsum, do, ctx.scale)
+        return dq, dk, dv, dg, None
+
+    chunk_gla_fwd_op.register_autograd(_bwd, setup_context=_setup_ctx)
+    return True
+
+
+_CHUNK_GLA_CUSTOM_OP_AVAILABLE = _register_chunk_gla_custom_ops()
+
+
 class GatedLinearRecurrence(nn.Module):
     """
     Gated linear recurrence for token mixing (RWKV-inspired).
@@ -529,19 +636,20 @@ class GatedLinearRecurrence(nn.Module):
         k: torch.Tensor,
         v: torch.Tensor,
         valid_mask: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        output_final_state: bool = True,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """
         Parallel linear recurrence via flash-linear-attention's chunk_gla kernel.
 
         Uses production-quality Triton kernels that handle all numerical edge
-        cases (log-space gating, chunked scan, proper backward). No manual
-        overflow handling needed.
+        cases (log-space gating, chunked scan, proper backward). When
+        output_final_state is False on CUDA, dispatches through the zero-graph-break
+        torch.library custom op `pilon::chunk_gla_fwd_op` so torch.compile fuses
+        the entire transformer layer without graph breaks.
 
         The GLA recurrence is: s_t = diag(exp(g_t)) * s_{t-1} + k_t^T * v_t
         with output o_t = q_t * s_t, where g is the log-space forget gate.
         """
-        from fla.ops.gla import chunk_gla
-
         batch_size, seq_len, _, _ = q.shape
 
         # Griffin-style log-space decay: always negative
@@ -559,6 +667,13 @@ class GatedLinearRecurrence(nn.Module):
             k_gated = k_gated * valid_mask.to(dtype=k_gated.dtype)
             log_decay = log_decay * valid_mask.to(dtype=log_decay.dtype)
 
+        if not output_final_state and q.is_cuda and _CHUNK_GLA_CUSTOM_OP_AVAILABLE:
+            out, _, _ = torch.ops.pilon.chunk_gla_fwd_op(
+                q, k_gated, v, log_decay, float(self.d_head ** -0.5)
+            )
+            return out, None
+
+        from fla.ops.gla import chunk_gla
         # chunk_gla handles the full recurrence with proper numerics
         # q, k, v: (B, T, H, K/V), g: (B, T, H, K) — log-space forget gate
         out, final_state = chunk_gla(
@@ -567,7 +682,7 @@ class GatedLinearRecurrence(nn.Module):
             v=v.contiguous(),
             g=log_decay.contiguous(),
             scale=self.d_head ** -0.5,
-            output_final_state=True,
+            output_final_state=output_final_state,
         )
         # out: (B, T, H, V), final_state: (B, H, K, V)
 
@@ -635,7 +750,9 @@ class GatedLinearRecurrence(nn.Module):
             out, state = self._forward_sequential(x, q, k, v, past_kv, valid_mask=valid_mask)
         else:
             # Training / prefill: use parallel path (torch.compile friendly)
-            out, state = self._forward_parallel(x, q, k, v, valid_mask=valid_mask)
+            out, state = self._forward_parallel(
+                x, q, k, v, valid_mask=valid_mask, output_final_state=use_cache
+            )
 
         # Flatten heads: (B, T, H*D)
         out = out.reshape(batch_size, seq_len, self.hidden_dim)
@@ -719,7 +836,6 @@ class CompositionalGatedRecurrence(nn.Module):
         self.recurrence_norm = _RMSNorm(self.hidden_dim)
         self.dropout = nn.Dropout(dropout)
 
-    @torch.compiler.disable
     def forward(
         self,
         x: torch.Tensor,
@@ -782,6 +898,11 @@ class CompositionalGatedRecurrence(nn.Module):
                 initial_state=past_kv,
                 output_final_state=True,
             )
+        elif not use_cache and q.is_cuda and _CHUNK_GLA_CUSTOM_OP_AVAILABLE:
+            out, _, _ = torch.ops.pilon.chunk_gla_fwd_op(
+                q, k_gated, v, log_decay, float(self.d_head ** -0.5)
+            )
+            state = None
         else:
             # Training / prefill: GLA Triton kernel
             from fla.ops.gla import chunk_gla
@@ -791,7 +912,7 @@ class CompositionalGatedRecurrence(nn.Module):
                 v=v.contiguous(),
                 g=log_decay.contiguous(),
                 scale=self.d_head ** -0.5,
-                output_final_state=True,
+                output_final_state=use_cache,
             )
 
         out = out.reshape(batch_size, seq_len, self.hidden_dim)
