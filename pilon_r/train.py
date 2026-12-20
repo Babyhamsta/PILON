@@ -1052,6 +1052,7 @@ def train_v2(args: argparse.Namespace) -> None:
                 router_hidden_dim=args.moe_router_hidden_dim,
                 aux_loss_weight=max(0.0, float(args.moe_aux_loss_weight)),
                 load_balancing=not args.no_moe_load_balancing,
+                dispatch_mode=args.moe_dispatch,
             )
 
         pc = model_config.primitive_config
@@ -2316,6 +2317,8 @@ def main() -> None:
                         help="Auxiliary load-balancing weight for MoE")
     parser.add_argument("--no-moe-load-balancing", action="store_true",
                         help="Disable MoE load balancing loss")
+    parser.add_argument("--moe-dispatch", type=str, choices=["legacy", "recipe_merge"], default="legacy",
+                        help="MoE dispatch mode: 'legacy' (token-grouped loop) or 'recipe_merge' (vectorized rank-space merge, H6)")
     # Phase C: Attention variants
     parser.add_argument("--attention-type", type=str, default="gated_recurrence",
                         choices=["standard_mha", "compositional_mha", "gated_recurrence",

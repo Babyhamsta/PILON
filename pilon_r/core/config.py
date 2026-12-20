@@ -39,6 +39,9 @@ class MoEConfig:
     load_balancing: bool = True  # Enable load balancing loss
     router_z_loss_coef: float = 0.0  # Z-loss coefficient (0 = disabled)
 
+    # Dispatch mode: "legacy" (token-grouped loop) or "recipe_merge" (vectorized rank-space merge)
+    dispatch_mode: str = "legacy"
+
 
 @dataclass
 class PrimitiveConfig:
