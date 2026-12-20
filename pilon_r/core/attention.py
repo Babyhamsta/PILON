@@ -620,6 +620,9 @@ class GatedLinearRecurrence(nn.Module):
         self.recurrence_norm = _RMSNorm(self.hidden_dim)
 
         self.dropout = nn.Dropout(dropout)
+        # H4: Optional verification cache for exact O(1) speculative GLA rollback
+        self._save_verify_kvg: bool = False
+        self._last_verify_kvg: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None
 
         self._init_weights()
 
@@ -713,6 +716,14 @@ class GatedLinearRecurrence(nn.Module):
             k_gated = k_gated * valid_mask.to(dtype=k_gated.dtype)
             log_decay = log_decay * valid_mask.to(dtype=log_decay.dtype)
 
+        if self._save_verify_kvg:
+            self._last_verify_kvg = (
+                q.detach().contiguous(),
+                k_gated.detach().contiguous(),
+                v.detach().contiguous(),
+                log_decay.detach().contiguous(),
+            )
+
         out, final_state = fused_recurrent_gla(
             q=q.contiguous(),
             k=k_gated.contiguous(),
@@ -723,6 +734,31 @@ class GatedLinearRecurrence(nn.Module):
             output_final_state=True,
         )
         return out, final_state
+
+    @torch.no_grad()
+    def advance_state_subset(self, prev_state: torch.Tensor, n_tokens: int) -> torch.Tensor:
+        """Exact GLA state rollback after accepting `n_tokens` from last verify pass."""
+        if n_tokens <= 0 or self._last_verify_kvg is None:
+            return prev_state
+        q, k_gated, v, log_decay = self._last_verify_kvg
+        if n_tokens >= q.size(1):
+            from fla.ops.gla import fused_recurrent_gla
+            _, state = fused_recurrent_gla(
+                q=q, k=k_gated, v=v, gk=log_decay,
+                scale=self.d_head ** -0.5, initial_state=prev_state, output_final_state=True,
+            )
+            return state
+        from fla.ops.gla import fused_recurrent_gla
+        _, state = fused_recurrent_gla(
+            q=q[:, :n_tokens].contiguous(),
+            k=k_gated[:, :n_tokens].contiguous(),
+            v=v[:, :n_tokens].contiguous(),
+            gk=log_decay[:, :n_tokens].contiguous(),
+            scale=self.d_head ** -0.5,
+            initial_state=prev_state,
+            output_final_state=True,
+        )
+        return state
 
     def forward(
         self,

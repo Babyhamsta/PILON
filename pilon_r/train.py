@@ -1082,6 +1082,14 @@ def train_v2(args: argparse.Namespace) -> None:
     if args.exit_threshold is not None:
         model_config.exit_threshold = args.exit_threshold
 
+    # H4: Composition-only Multi-Token Prediction heads
+    if getattr(args, "mtp_heads", 0) > 0:
+        model_config.mtp_n_heads = int(args.mtp_heads)
+    if getattr(args, "mtp_loss_weight", None) is not None:
+        model_config.mtp_loss_weight = float(args.mtp_loss_weight)
+    if getattr(args, "mtp_top_k", None) is not None:
+        model_config.mtp_top_k = int(args.mtp_top_k)
+
     # Ternary quantization (BitNet b1.58)
     if model_config.ffn_type == "compositional":
         if getattr(args, 'ternary', False):
@@ -1743,6 +1751,8 @@ def train_v2(args: argparse.Namespace) -> None:
         joint_exit_loss_count = 0
         aux_loss_raw_accum = None
         aux_loss_count = 0
+        mtp_loss_accum = None
+        mtp_loss_count = 0
         grad_norm_value = 0.0
 
         optimizer.zero_grad(set_to_none=True)
@@ -1811,6 +1821,10 @@ def train_v2(args: argparse.Namespace) -> None:
                     aux_loss_tensor = aux_candidate.to(dtype=lm_loss.dtype)
                     if moe_aux_loss_weight > 0.0:
                         total_loss = total_loss + moe_aux_loss_weight * aux_loss_tensor
+
+                mtp_loss_tensor = outputs.get("mtp_loss")
+                if mtp_loss_tensor is not None and model_config.mtp_loss_weight > 0.0:
+                    total_loss = total_loss + model_config.mtp_loss_weight * mtp_loss_tensor.to(dtype=lm_loss.dtype)
 
                 distill_loss = None
                 if teacher is not None and scaffold_alpha > 0.0:
@@ -1884,6 +1898,10 @@ def train_v2(args: argparse.Namespace) -> None:
                 a_d = aux_loss_tensor.detach().float()
                 aux_loss_raw_accum = a_d if aux_loss_raw_accum is None else (aux_loss_raw_accum + a_d)
                 aux_loss_count += 1
+            if mtp_loss_tensor is not None:
+                m_d = mtp_loss_tensor.detach().float()
+                mtp_loss_accum = m_d if mtp_loss_accum is None else (mtp_loss_accum + m_d)
+                mtp_loss_count += 1
 
             # Backward
             total_loss = total_loss / grad_accum_steps
@@ -1966,6 +1984,9 @@ def train_v2(args: argparse.Namespace) -> None:
             )
             aux_loss_scaled_value = (
                 moe_aux_loss_weight * aux_loss_raw_value if aux_loss_raw_value is not None else None
+            )
+            mtp_loss_value = (
+                float(mtp_loss_accum.item()) / mtp_loss_count if mtp_loss_count > 0 and mtp_loss_accum is not None else None
             )
             now = time.time()
             step_dt = max(1e-6, now - step_time)
@@ -2080,6 +2101,8 @@ def train_v2(args: argparse.Namespace) -> None:
                 log_dict["aux_loss"] = aux_loss_raw_value
                 log_dict["aux_loss_scaled"] = aux_loss_scaled_value
                 log_dict["aux_loss_weight"] = moe_aux_loss_weight
+            if mtp_loss_value is not None:
+                log_dict["mtp_loss"] = mtp_loss_value
 
             # Enhanced VRAM tracking
             if device.startswith("cuda"):
@@ -2348,6 +2371,13 @@ def main() -> None:
                         help="Snap Phase 2 top_k to at most 3 discrete buckets to avoid per-step torch.compile recompiles")
     parser.add_argument("--no-phase-lr-decay", action="store_true",
                         help="Keep LR multipliers at 1.0 across phases so cosine schedule controls LR directly")
+    # H4: Composition-only Multi-Token Prediction (MTP) heads
+    parser.add_argument("--mtp-heads", type=int, default=0,
+                        help="Number of composition-only MTP heads predicting t+2..t+1+M (0 = disabled)")
+    parser.add_argument("--mtp-loss-weight", type=float, default=0.3,
+                        help="Loss weight for auxiliary MTP loss")
+    parser.add_argument("--mtp-top-k", type=int, default=4,
+                        help="Top-k primitives per MTP head")
 
     args = parser.parse_args()
     args.tf32 = not args.no_tf32
