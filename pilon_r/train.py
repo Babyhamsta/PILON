@@ -1117,6 +1117,21 @@ def train_v2(args: argparse.Namespace) -> None:
     if hasattr(args, 'attn_top_k') and args.attn_top_k is not None:
         model_config.attn_top_k = args.attn_top_k
 
+    # H5: Optional depth override (scales primitive bands proportionally)
+    if getattr(args, "n_layers", None) is not None:
+        from .core.upcycle import build_proportional_bands
+        new_n_layers = max(1, int(args.n_layers))
+        if new_n_layers != model_config.n_layers:
+            model_config.n_layers = new_n_layers
+            if model_config.ffn_type == "compositional":
+                model_config.primitive_config.bands = build_proportional_bands(
+                    new_n_layers, model_config.primitive_config.bands
+                )
+            logger.info(
+                f"Overrode n_layers={new_n_layers}; bands="
+                f"{[(b.name, b.layers) for b in model_config.primitive_config.bands]}"
+            )
+
     # Override sequence length if specified
     if args.seq_len is not None:
         model_config.max_seq_len = args.seq_len
@@ -1208,6 +1223,16 @@ def train_v2(args: argparse.Namespace) -> None:
 
     # Build model
     model = create_model(model_config)
+    if getattr(args, "upcycle_from", None):
+        if args.resume is not None:
+            raise ValueError("--upcycle-from and --resume are mutually exclusive.")
+        from .core.upcycle import upcycle_model_from_checkpoint
+        upc = upcycle_model_from_checkpoint(model, args.upcycle_from)
+        logger.info(
+            f"Upcycled {upc['src_layers']}L ({upc['src_params']:,} params) -> "
+            f"{upc['dst_layers']}L ({upc['dst_params']:,} params, +{upc['param_growth_pct']:.1f}%) "
+            f"from {upc['source_checkpoint']}; inserted={upc['inserted_layers']}; banks={upc['banks_reused']}"
+        )
     device = args.device
     if device.startswith("cuda") and not torch.cuda.is_available():
         logger.warning("CUDA not available, falling back to CPU")
@@ -2378,6 +2403,11 @@ def main() -> None:
                         help="Loss weight for auxiliary MTP loss")
     parser.add_argument("--mtp-top-k", type=int, default=4,
                         help="Top-k primitives per MTP head")
+    # H5: Pretrained primitive bank upcycling (depth expansion)
+    parser.add_argument("--n-layers", type=int, default=None,
+                        help="Override transformer layer count (proportionally scales primitive bands)")
+    parser.add_argument("--upcycle-from", type=str, default=None,
+                        help="Path to smaller pretrained PILON checkpoint to upcycle into this model")
 
     args = parser.parse_args()
     args.tf32 = not args.no_tf32
