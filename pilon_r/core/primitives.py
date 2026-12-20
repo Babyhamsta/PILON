@@ -553,6 +553,71 @@ class PrimitiveBank(nn.Module):
         out_flat = self._rescale_output(out_flat, scale_A, scale_B, scale_x, Qb)
         return out_flat.view(batch, seq, self.d_out)
 
+    def forward_token_weighted(
+        self,
+        x: torch.Tensor,
+        token_weights: torch.Tensor,
+        active_rank: Optional[int] = None,
+        active_primitives: Optional[int] = None,
+    ) -> torch.Tensor:
+        """
+        Vectorized per-token weighted forward over the primitive bank (H6).
+
+        Used by recipe-merging MoE: each token supplies merged primitive weights
+        `w_t = g(x_t) @ W_E` of shape `(T, active_n)`, applied directly in rank
+        space between two contiguous GEMMs over packed `A_cat`/`B_cat`:
+        - Zero Python loops
+        - Zero CPU-GPU syncs
+        - Zero `(T, P, d_out)` materialization
+        """
+        active_n = self.n_primitives
+        if active_primitives is not None and active_primitives < self.n_primitives:
+            active_n = max(1, int(active_primitives))
+
+        rank = self.rank if active_rank is None else max(1, min(self.rank, int(active_rank)))
+        if active_rank is not None:
+            scale = self.latent_scale[:rank]
+            bias = self.latent_bias[:rank]
+        else:
+            scale = self.latent_scale
+            bias = self.latent_bias
+
+        if self.ternary:
+            if (
+                self._q_cache_valid
+                and self._A_q_cache is not None
+                and self._B_q_cache is not None
+            ):
+                A_sel = self._A_q_cache[:active_n]
+                B_sel = self._B_q_cache[:active_n]
+            else:
+                A_sel, B_sel, _, _ = self._quantize_weights(
+                    self.A[:active_n], self.B[:active_n]
+                )
+        else:
+            A_sel = self.A[:active_n]
+            B_sel = self.B[:active_n]
+
+        if active_rank is not None:
+            A_sel = A_sel[:, :, :rank]
+            B_sel = B_sel[:, :rank, :]
+
+        x, _, _ = self._quantize_input(x)
+        batch, seq, _ = x.shape
+        x_flat = x.reshape(-1, self.d_in)
+
+        # Packed contiguous bank matrices: (d_in, P*r) and (P*r, d_out)
+        A_cat = A_sel.permute(1, 0, 2).contiguous().view(self.d_in, active_n * rank)
+        B_cat = B_sel.contiguous().view(active_n * rank, self.d_out)
+
+        # Two contiguous GEMMs with per-token recipe weighting in rank space
+        U = (x_flat @ A_cat).view(-1, active_n, rank)
+        U = U * scale.to(dtype=U.dtype) + bias.to(dtype=U.dtype)
+        tw = token_weights[:, :active_n].to(dtype=U.dtype).unsqueeze(-1)
+        U = U * tw
+        out_flat = U.reshape(-1, active_n * rank) @ B_cat
+        return out_flat.view(batch, seq, self.d_out)
+
     @torch.no_grad()
     def compute_folded_weights(
         self,

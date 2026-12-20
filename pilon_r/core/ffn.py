@@ -799,8 +799,11 @@ class MoECompositionalFFN(nn.Module):
         temperature: float = 1.0,
         load_balancing: bool = True,
         use_subln: bool = False,
+        dispatch_mode: str = "legacy",
     ):
         super().__init__()
+        if dispatch_mode not in ("legacy", "recipe_merge"):
+            raise ValueError(f"Unknown MoE dispatch_mode: {dispatch_mode}. Use 'legacy' or 'recipe_merge'.")
         self.d_model = d_model
         self.d_ff = d_ff
         self.layer_idx = layer_idx
@@ -809,6 +812,7 @@ class MoECompositionalFFN(nn.Module):
         self.top_k_primitives = top_k_primitives
         self.n_primitives = n_primitives
         self.load_balancing = load_balancing
+        self.dispatch_mode = dispatch_mode
 
         # Shared primitive banks (reference, not owned)
         self.primitive_banks = primitive_banks
@@ -854,12 +858,22 @@ class MoECompositionalFFN(nn.Module):
         self._last_router_probs = None
         # Runtime override for expert top-k (default: config top_k_experts).
         self.runtime_top_k: Optional[int] = top_k_experts
+        self.active_rank: Optional[int] = None
+        self.active_primitives: Optional[int] = None
         self.runtime_step: Optional[int] = None
         self.topk_cache_steps: Optional[int] = None
         self._fc1_expert_topk_cache: Optional[Dict[str, torch.Tensor]] = None
         self._fc2_expert_topk_cache: Optional[Dict[str, torch.Tensor]] = None
         self._fc1_dense_fused_cache: Optional[Dict[str, Any]] = None
         self._fc2_dense_fused_cache: Optional[Dict[str, Any]] = None
+
+    def fold_for_inference(self, mode: str = "auto") -> bool:
+        """MoE uses dynamic per-token recipes and cannot be statically folded."""
+        return False
+
+    def unfold_for_inference(self) -> None:
+        """No-op for dynamic MoE layers."""
+        return None
 
     def train(self, mode: bool = True):
         """Clear inference-only fused map caches when switching modes."""
@@ -1198,7 +1212,8 @@ class MoECompositionalFFN(nn.Module):
 
         # Router forward
         router_logits = self.router(x)
-        self._last_router_logits = router_logits.detach()
+        if self.dispatch_mode != "recipe_merge" or not torch.compiler.is_compiling():
+            self._last_router_logits = router_logits.detach()
         router_probs = F.softmax(router_logits, dim=-1)
 
         # Runtime top-k (None falls back to config top_k_experts).
@@ -1227,10 +1242,45 @@ class MoECompositionalFFN(nn.Module):
             expert_mask.scatter_(-1, top_k_indices, 1.0)
 
         # Store effective probs for logging (masked when hard routing active)
-        self._last_router_probs = effective_router_probs.detach()
+        if self.dispatch_mode != "recipe_merge" or not torch.compiler.is_compiling():
+            self._last_router_probs = effective_router_probs.detach()
 
         # Get all expert composition weights: (n_experts, n_primitives)
         fc1_expert_weights, fc2_expert_weights = self.expert_compositions.get_all_expert_weights()
+
+        # H6: Vectorized recipe-merging dispatch (zero Python loops, zero CPU-GPU syncs)
+        if self.dispatch_mode == "recipe_merge":
+            n_tokens = batch_size * seq_len
+            g_flat = effective_router_probs.reshape(n_tokens, self.n_experts)
+            w_fc1_tok = g_flat @ fc1_expert_weights.to(dtype=g_flat.dtype)
+            w_fc2_tok = g_flat @ fc2_expert_weights.to(dtype=g_flat.dtype)
+
+            h = fc1_bank.forward_token_weighted(
+                x,
+                w_fc1_tok,
+                active_rank=self.active_rank,
+                active_primitives=self.active_primitives,
+            )
+            h = self.dropout(self.activation(h))
+            output = fc2_bank.forward_token_weighted(
+                h,
+                w_fc2_tok,
+                active_rank=self.active_rank,
+                active_primitives=self.active_primitives,
+            )
+            if self.subln is not None:
+                output = self.subln(output)
+
+            if self.load_balancing and self.training:
+                aux_loss = compute_load_balancing_loss(router_probs, expert_mask)
+            else:
+                aux_loss = x.new_zeros(())
+
+            return {
+                "output": output,
+                "aux_loss": aux_loss,
+                "router_logits": router_logits,
+            }
 
         primitive_top_k = max(1, min(self.top_k_primitives, self.n_primitives))
 
@@ -1553,6 +1603,7 @@ def create_ffn(
                 temperature=temperature,
                 load_balancing=moe_config.load_balancing,
                 use_subln=use_subln,
+                dispatch_mode=getattr(moe_config, "dispatch_mode", "legacy"),
             )
         else:
             # Phase A: Static composition
