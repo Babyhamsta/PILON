@@ -114,6 +114,7 @@ class CompositionalFFN(nn.Module):
         forward_fast_mode: str = "auto",
         forward_fast_min_topk: Optional[int] = None,
         use_subln: bool = False,
+        composition_mode: str = "softmax",
     ):
         super().__init__()
         self.d_model = d_model
@@ -143,7 +144,8 @@ class CompositionalFFN(nn.Module):
             n_primitives=n_primitives,
             top_k=top_k,
             layer_idx=layer_idx,
-            temperature=temperature
+            temperature=temperature,
+            composition_mode=composition_mode,
         )
 
         self.dropout = nn.Dropout(dropout)
@@ -379,6 +381,8 @@ class CompositionalFFN(nn.Module):
 
         fc1_weights = self.composition_weights.get_fc1_weights()
         fc2_weights = self.composition_weights.get_fc2_weights()
+        fc1_signs = self.composition_weights.get_fc1_signs()
+        fc2_signs = self.composition_weights.get_fc2_signs()
 
         effective_top_k_fc1 = self.runtime_top_k_fc1
         if effective_top_k_fc1 is None:
@@ -402,6 +406,7 @@ class CompositionalFFN(nn.Module):
             active_rank=active_rank,
             active_primitives=active_primitives,
             mode=mode,
+            signs=fc1_signs,
         )
         self._folded_fc2 = fc2_bank.compute_folded_weights(
             fc2_weights,
@@ -409,6 +414,7 @@ class CompositionalFFN(nn.Module):
             active_rank=active_rank,
             active_primitives=active_primitives,
             mode=mode,
+            signs=fc2_signs,
         )
         return True
 
@@ -470,9 +476,11 @@ class CompositionalFFN(nn.Module):
             fc1_bank = self.primitive_banks.get_fc1_bank(self.layer_idx)
             fc2_bank = self.primitive_banks.get_fc2_bank(self.layer_idx)
 
-        # Get composition weights
+        # Get composition weights (and optional signed multipliers)
         fc1_weights = self.composition_weights.get_fc1_weights()
         fc2_weights = self.composition_weights.get_fc2_weights()
+        fc1_signs = self.composition_weights.get_fc1_signs()
+        fc2_signs = self.composition_weights.get_fc2_signs()
 
         # Use runtime overrides if set, else config values
         effective_top_k_fc1 = self.runtime_top_k_fc1
@@ -532,10 +540,12 @@ class CompositionalFFN(nn.Module):
                     fc1_scores, effective_top_k_fc1, self._fc1_topk_cache, effective_n_primitives
                 )
                 fc1_weights = torch.full_like(fc1_scores, 1.0 / self.n_primitives)
+                use_fc1_signs = None
             else:
                 fc1_indices = self._get_cached_indices(
                     fc1_weights, effective_top_k_fc1, self._fc1_topk_cache, effective_n_primitives
                 )
+                use_fc1_signs = fc1_signs
             h = fc1_bank.forward_topk_fused(
                 x,
                 fc1_weights,
@@ -544,6 +554,7 @@ class CompositionalFFN(nn.Module):
                 top_indices=fc1_indices,
                 active_primitives=active_primitives,
                 preselected=fc1_preselected,
+                signs=use_fc1_signs,
             )
         elif (
             self.use_fused_topk
@@ -558,6 +569,7 @@ class CompositionalFFN(nn.Module):
                 top_k=effective_n_primitives,
                 active_rank=active_rank,
                 active_primitives=active_primitives,
+                signs=fc1_signs,
             )
         elif _use_fast_path(effective_top_k_fc1, effective_n_primitives, force_uniform_fc1):
             h = fc1_bank.forward_fast(
@@ -565,7 +577,8 @@ class CompositionalFFN(nn.Module):
                 fc1_weights,
                 top_k=effective_top_k_fc1,
                 active_rank=active_rank,
-                active_primitives=active_primitives
+                active_primitives=active_primitives,
+                signs=fc1_signs,
             )
         else:
             h = fc1_bank.forward(
@@ -573,7 +586,8 @@ class CompositionalFFN(nn.Module):
                 fc1_weights,
                 top_k=effective_top_k_fc1,
                 active_rank=active_rank,
-                active_primitives=active_primitives
+                active_primitives=active_primitives,
+                signs=fc1_signs,
             )
 
         # Activation
@@ -604,10 +618,12 @@ class CompositionalFFN(nn.Module):
                     fc2_scores, effective_top_k_fc2, self._fc2_topk_cache, effective_n_primitives
                 )
                 fc2_weights = torch.full_like(fc2_scores, 1.0 / self.n_primitives)
+                use_fc2_signs = None
             else:
                 fc2_indices = self._get_cached_indices(
                     fc2_weights, effective_top_k_fc2, self._fc2_topk_cache, effective_n_primitives
                 )
+                use_fc2_signs = fc2_signs
             out = fc2_bank.forward_topk_fused(
                 h,
                 fc2_weights,
@@ -616,6 +632,7 @@ class CompositionalFFN(nn.Module):
                 top_indices=fc2_indices,
                 active_primitives=active_primitives,
                 preselected=fc2_preselected,
+                signs=use_fc2_signs,
             )
         elif (
             self.use_fused_topk
@@ -630,6 +647,7 @@ class CompositionalFFN(nn.Module):
                 top_k=effective_n_primitives,
                 active_rank=active_rank,
                 active_primitives=active_primitives,
+                signs=fc2_signs,
             )
         elif _use_fast_path(effective_top_k_fc2, effective_n_primitives, force_uniform_fc2):
             out = fc2_bank.forward_fast(
@@ -637,7 +655,8 @@ class CompositionalFFN(nn.Module):
                 fc2_weights,
                 top_k=effective_top_k_fc2,
                 active_rank=active_rank,
-                active_primitives=active_primitives
+                active_primitives=active_primitives,
+                signs=fc2_signs,
             )
         else:
             out = fc2_bank.forward(
@@ -645,7 +664,8 @@ class CompositionalFFN(nn.Module):
                 fc2_weights,
                 top_k=effective_top_k_fc2,
                 active_rank=active_rank,
-                active_primitives=active_primitives
+                active_primitives=active_primitives,
+                signs=fc2_signs,
             )
 
         if self.subln is not None:
@@ -1504,6 +1524,7 @@ def create_ffn(
     forward_fast_min_topk: Optional[int] = None,
     moe_config: Optional[Any] = None,  # MoEConfig from config.py
     use_subln: bool = False,
+    composition_mode: str = "softmax",
 ) -> nn.Module:
     """
     Factory function to create FFN layer.
@@ -1571,6 +1592,7 @@ def create_ffn(
                 forward_fast_mode=forward_fast_mode,
                 forward_fast_min_topk=forward_fast_min_topk,
                 use_subln=use_subln,
+                composition_mode=composition_mode,
             )
     else:
         raise ValueError(f"Unknown ffn_type: {ffn_type}")

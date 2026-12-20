@@ -169,7 +169,8 @@ def get_runtime_top_k(
     phase1_frac: float,
     phase2_frac: float,
     phase1_sparse: bool = False,
-    phase1_top_k: Optional[int] = None
+    phase1_top_k: Optional[int] = None,
+    discrete_buckets: bool = False,
 ) -> Optional[int]:
     phase1_end = int(total_steps * phase1_frac)
     phase2_end = int(total_steps * phase2_frac)
@@ -186,6 +187,16 @@ def get_runtime_top_k(
         if phase1_sparse:
             start_k = phase1_top_k or top_k_final
         start_k = int(max(1, min(n_primitives, start_k)))
+
+        if discrete_buckets:
+            mid_k = int(top_k_mid) if top_k_mid is not None else int(round(0.5 * (start_k + top_k_final)))
+            mid_k = max(1, min(n_primitives, mid_k))
+            frac = (step - phase1_end) / float(max(1, phase2_end - phase1_end))
+            if frac < 1.0 / 3.0:
+                return start_k
+            if frac < 2.0 / 3.0:
+                return mid_k
+            return int(max(1, min(n_primitives, top_k_final)))
 
         if top_k_mid is not None:
             phase2_mid = phase1_end + max(1, (phase2_end - phase1_end) // 2)
@@ -993,6 +1004,8 @@ def train_v2(args: argparse.Namespace) -> None:
             model_config.primitive_config.top_k_fc2 = args.top_k_fc2
         if args.composition_temp is not None:
             model_config.primitive_config.temperature = args.composition_temp
+        if getattr(args, "composition_mode", None) is not None:
+            model_config.primitive_config.composition_mode = args.composition_mode
         if args.forward_fast_mode is not None:
             model_config.primitive_config.forward_fast_mode = args.forward_fast_mode
         if args.forward_fast_min_topk is not None:
@@ -1485,6 +1498,7 @@ def train_v2(args: argparse.Namespace) -> None:
         phase = get_phase(step, int(train_config.total_steps * phase1_frac), int(train_config.total_steps * phase2_frac))
         scaffold_alpha = get_scaffold_alpha(step, train_config.total_steps, phase1_frac, phase2_frac)
         active_rank = get_active_rank(step, train_config.total_steps, rank_start, rank_mid, rank_final, phase1_frac, phase2_frac)
+        discrete_topk = bool(getattr(args, "discrete_topk_buckets", False))
         runtime_top_k = get_runtime_top_k(
             step,
             train_config.total_steps,
@@ -1494,7 +1508,8 @@ def train_v2(args: argparse.Namespace) -> None:
             phase1_frac,
             phase2_frac,
             phase1_sparse=args.phase1_sparse,
-            phase1_top_k=args.phase1_top_k
+            phase1_top_k=args.phase1_top_k,
+            discrete_buckets=discrete_topk,
         )
         if is_moe:
             # Keep MoE routing sparse and stable unless explicitly changed in config.
@@ -1508,7 +1523,8 @@ def train_v2(args: argparse.Namespace) -> None:
             phase1_frac,
             phase2_frac,
             phase1_sparse=args.phase1_sparse,
-            phase1_top_k=args.phase1_top_k
+            phase1_top_k=args.phase1_top_k,
+            discrete_buckets=discrete_topk,
         )
         runtime_top_k_fc2 = get_runtime_top_k(
             step,
@@ -1519,7 +1535,8 @@ def train_v2(args: argparse.Namespace) -> None:
             phase1_frac,
             phase2_frac,
             phase1_sparse=args.phase1_sparse,
-            phase1_top_k=args.phase1_top_k
+            phase1_top_k=args.phase1_top_k,
+            discrete_buckets=discrete_topk,
         )
 
         active_primitives = None
@@ -1614,7 +1631,12 @@ def train_v2(args: argparse.Namespace) -> None:
                     p_max = p.max().item()
                     p_std = p.std().item()
                     gnorm = p.grad.norm().item() if p.grad is not None else 0.0
-                    logger.info(f"Step {step} (Phase {phase}): {name} req_grad={any_req} max={p_max:.4f} std={p_std:.4f} gnorm={gnorm:.4e}")
+                    sign_info = ""
+                    cw0 = getattr(raw_model.layers[0].ffn, "composition_weights", None)
+                    if cw0 is not None and getattr(cw0, "fc1_sign_logits", None) is not None:
+                        sv = torch.tanh(cw0.fc1_sign_logits.detach())
+                        sign_info = f" |sign|={sv.abs().mean().item():.3f} neg={(sv < 0).float().mean().item():.2f}"
+                    logger.info(f"Step {step} (Phase {phase}): {name} req_grad={any_req} max={p_max:.4f} std={p_std:.4f} gnorm={gnorm:.4e}{sign_info}")
 
             # Optional progressive unfreeze (applies after phase-specific flags)
             if args.progressive_unfreeze:
@@ -1913,7 +1935,7 @@ def train_v2(args: argparse.Namespace) -> None:
                 muon_group_lr = None
                 for group in optimizer.param_groups:
                     gname = group.get("name")
-                    otype = group.get("opt_type")
+                    otype = group.get("optimizer_type") or group.get("opt_type")
                     if otype in ("muon_2d", "muon_row_sparse") and muon_group_lr is None:
                         muon_group_lr = float(group.get("lr", 0.0))
                     if gname == "primitives":
@@ -2143,6 +2165,10 @@ def main() -> None:
     parser.add_argument("--uniform-topk-phase1", action="store_true", help="Use uniform weights for top-k in phase1")
     parser.add_argument("--topk-cache-steps", type=int, default=None, help="Cache top-k indices for N steps")
     parser.add_argument("--composition-temp", type=float, default=None, help="Override composition softmax temperature")
+    parser.add_argument("--composition-mode", type=str, choices=["softmax", "signed"], default=None,
+                        help="Composition mode: softmax (convex hull) or signed (softmax * tanh(sign_logits))")
+    parser.add_argument("--discrete-topk-buckets", action="store_true",
+                        help="Snap Phase 2 top_k to at most 3 discrete buckets to avoid per-step torch.compile recompiles")
     parser.add_argument("--forward-fast-mode", type=str, choices=["auto", "on", "off"], default=None,
                         help="Compositional FFN execution path")
     parser.add_argument("--forward-fast-min-topk", type=int, default=None,

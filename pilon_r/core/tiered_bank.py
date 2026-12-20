@@ -173,9 +173,11 @@ class TieredPrimitiveBank(nn.Module):
         top_k: Optional[int] = None,
         active_rank: Optional[int] = None,
         active_primitives: Optional[int] = None,
+        signs: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Weighted combination of hot primitives (vectorized)."""
         hot_weights = self._remap_weights(weights)
+        hot_signs = signs[self.hot_indices] if signs is not None else None
 
         # Support rank scheduling
         A = self.A_hot[:, :, :active_rank] if active_rank is not None else self.A_hot
@@ -195,9 +197,13 @@ class TieredPrimitiveBank(nn.Module):
         if effective_top_k is not None and effective_top_k < n_hot:
             top_w, top_idx = torch.topk(hot_weights, effective_top_k, sorted=False)
             top_w = top_w / (top_w.sum().detach() + 1e-8)
+            if hot_signs is not None:
+                top_w = top_w * hot_signs.index_select(0, top_idx).to(dtype=top_w.dtype)
             A = A.index_select(0, top_idx)
             B = B.index_select(0, top_idx)
             hot_weights = top_w
+        elif hot_signs is not None:
+            hot_weights = hot_weights * hot_signs.to(dtype=hot_weights.dtype)
 
         batch, seq, _ = x.shape
         x_flat = x.reshape(-1, self.d_in)
@@ -221,9 +227,11 @@ class TieredPrimitiveBank(nn.Module):
         top_indices: Optional[torch.Tensor] = None,
         active_primitives: Optional[int] = None,
         preselected: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        signs: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Sparse fused forward over hot tier."""
         hot_weights = self._remap_weights(weights)
+        hot_signs = signs[self.hot_indices] if signs is not None else None
 
         A = self.A_hot[:, :, :active_rank] if active_rank is not None else self.A_hot
         B = self.B_hot[:, :active_rank, :] if active_rank is not None else self.B_hot
@@ -254,6 +262,7 @@ class TieredPrimitiveBank(nn.Module):
 
         top_w = top_w.float()
         top_w = top_w / (top_w.sum().detach() + 1e-8)
+        top_signs = hot_signs.index_select(0, top_idx) if hot_signs is not None else None
 
         if preselected is not None:
             A_sel, B_sel = preselected
@@ -261,13 +270,16 @@ class TieredPrimitiveBank(nn.Module):
             if top_w.numel() != actual_k:
                 top_w = top_w[:actual_k]
                 top_w = top_w / (top_w.sum().detach() + 1e-8)
+            if top_signs is not None and top_signs.numel() != actual_k:
+                top_signs = top_signs[:actual_k]
         else:
             A_sel = A.index_select(0, top_idx)
             B_sel = B.index_select(0, top_idx)
 
         sqrt_w = torch.sqrt(top_w + 1e-8).to(dtype=A_sel.dtype)
         A_sel = A_sel * sqrt_w[:, None, None]
-        B_sel = B_sel * sqrt_w[:, None, None]
+        b_w = (sqrt_w * top_signs.to(dtype=A_sel.dtype)) if top_signs is not None else sqrt_w
+        B_sel = B_sel * b_w[:, None, None]
 
         A_cat = A_sel.permute(1, 0, 2).contiguous().view(self.d_in, actual_k * rank)
         B_cat = B_sel.contiguous().view(actual_k * rank, self.d_out)
@@ -312,9 +324,11 @@ class TieredPrimitiveBank(nn.Module):
         active_rank: Optional[int] = None,
         top_indices: Optional[torch.Tensor] = None,
         active_primitives: Optional[int] = None,
+        signs: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Truly sparse forward over hot tier."""
         hot_weights = self._remap_weights(weights)
+        hot_signs = signs[self.hot_indices] if signs is not None else None
         effective_top_k = min(top_k, self.n_hot)
 
         A = self.A_hot[:, :, :active_rank] if active_rank is not None else self.A_hot
@@ -339,6 +353,8 @@ class TieredPrimitiveBank(nn.Module):
             top_w, top_idx = torch.topk(hot_weights, effective_top_k, sorted=False)
 
         top_w = top_w / (top_w.sum() + 1e-8)
+        if hot_signs is not None:
+            top_w = top_w * hot_signs.index_select(0, top_idx).to(dtype=top_w.dtype)
 
         A_sel = A.index_select(0, top_idx)
         B_sel = B.index_select(0, top_idx)
@@ -364,17 +380,21 @@ class TieredPrimitiveBank(nn.Module):
         top_k: Optional[int] = None,
         active_rank: Optional[int] = None,
         active_primitives: Optional[int] = None,
+        signs: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Fast forward: delegates to sparse for top-k, else compute all hot outputs."""
         hot_weights = self._remap_weights(weights)
+        hot_signs = signs[self.hot_indices] if signs is not None else None
         n_hot = hot_weights.numel()
 
         if top_k is not None and top_k < n_hot:
             # Use _forward_sparse_with_hot_weights to avoid double _remap_weights call
             return self._forward_sparse_with_hot_weights(
-                x, hot_weights, top_k=top_k, active_rank=active_rank
+                x, hot_weights, top_k=top_k, active_rank=active_rank, hot_signs=hot_signs
             )
 
+        if hot_signs is not None:
+            hot_weights = hot_weights * hot_signs.to(dtype=hot_weights.dtype)
         all_outputs = self.compute_all_outputs(x, active_rank=active_rank)
         return torch.einsum("bspd,p->bsd", all_outputs, hot_weights)
 
@@ -384,6 +404,7 @@ class TieredPrimitiveBank(nn.Module):
         hot_weights: torch.Tensor,
         top_k: int,
         active_rank: Optional[int] = None,
+        hot_signs: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Sparse forward using pre-remapped hot weights (avoids double remap)."""
         effective_top_k = min(top_k, self.n_hot)
@@ -399,6 +420,8 @@ class TieredPrimitiveBank(nn.Module):
 
         top_w, top_idx = torch.topk(hot_weights, effective_top_k, sorted=False)
         top_w = top_w / (top_w.sum() + 1e-8)
+        if hot_signs is not None:
+            top_w = top_w * hot_signs.index_select(0, top_idx).to(dtype=top_w.dtype)
 
         A_sel = A.index_select(0, top_idx)
         B_sel = B.index_select(0, top_idx)

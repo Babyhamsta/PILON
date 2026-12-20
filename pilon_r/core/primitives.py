@@ -321,7 +321,8 @@ class PrimitiveBank(nn.Module):
         weights: torch.Tensor,
         top_k: Optional[int] = None,
         active_rank: Optional[int] = None,
-        active_primitives: Optional[int] = None
+        active_primitives: Optional[int] = None,
+        signs: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """
         Apply weighted combination of primitives (vectorized).
@@ -331,6 +332,7 @@ class PrimitiveBank(nn.Module):
             weights: Composition weights (n_primitives,) - already softmaxed
             top_k: If provided, only use top_k primitives (sparse composition)
             active_rank: If provided, only use first active_rank dimensions of rank (for rank scheduling)
+            signs: Optional per-primitive sign multipliers in [-1, 1] (shape: n_primitives,)
 
         Returns:
             Output tensor (batch, seq, d_out)
@@ -338,11 +340,14 @@ class PrimitiveBank(nn.Module):
         # Support active primitive scheduling
         A = self.A
         B = self.B
+        s_sub = signs
         if active_primitives is not None and active_primitives < self.n_primitives:
             active_primitives = max(1, active_primitives)
             A = A[:active_primitives]
             B = B[:active_primitives]
             weights = weights[:active_primitives]
+            if s_sub is not None:
+                s_sub = s_sub[:active_primitives]
             if top_k is not None:
                 top_k = min(top_k, active_primitives)
 
@@ -352,9 +357,14 @@ class PrimitiveBank(nn.Module):
             top_weights, top_indices = torch.topk(weights, top_k, sorted=False)
             tw_f = top_weights.float()
             top_weights = (tw_f / (tw_f.sum().detach() + 1e-8)).to(dtype=weights.dtype)
+            if s_sub is not None:
+                top_signs = s_sub.index_select(0, top_indices)
+                top_weights = top_weights * top_signs.to(dtype=top_weights.dtype)
             A = A.index_select(0, top_indices)
             B = B.index_select(0, top_indices)
             weights = top_weights
+        elif s_sub is not None:
+            weights = weights * s_sub.to(dtype=weights.dtype)
 
         # Ternary quantization on full rank (matches cached path behaviour)
         A, B, scale_A, scale_B = self._quantize_weights(A, B)
@@ -417,6 +427,7 @@ class PrimitiveBank(nn.Module):
         top_indices: Optional[torch.Tensor] = None,
         active_primitives: Optional[int] = None,
         preselected: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        signs: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """
         Sparse fused forward: build a single low-rank map from top-k primitives.
@@ -441,20 +452,25 @@ class PrimitiveBank(nn.Module):
 
         # Support active primitive scheduling
         active_n = self.n_primitives
+        s_sub = signs
         if active_primitives is not None and active_primitives < self.n_primitives:
             active_n = max(1, active_primitives)
             A = A[:active_n]
             B = B[:active_n]
             weights = weights[:active_n]
+            if s_sub is not None:
+                s_sub = s_sub[:active_n]
             top_k = min(top_k, active_n)
 
         # Fast dense full-bank branch: avoids topk + index_select AND never
         # materializes the massive (B, T, P, d_out) tensor from compute_all_outputs().
         full_bank_dense = (top_indices is None and preselected is None and top_k >= active_n)
+        top_signs: Optional[torch.Tensor] = None
         if full_bank_dense:
             top_k = active_n
             tw_f = weights.float()
             top_weights = tw_f / (tw_f.sum().detach() + 1e-8) if active_n < self.n_primitives else tw_f
+            top_signs = s_sub
             if self.ternary:
                 if self._q_cache_valid and self._A_q_cache is not None:
                     A_sel = self._A_q_cache[:active_n]
@@ -487,6 +503,8 @@ class PrimitiveBank(nn.Module):
             # partition gradient to unselected logits and prevent fp16 underflow).
             tw_f = top_weights.float()
             top_weights = tw_f / (tw_f.sum().detach() + 1e-8)
+            if s_sub is not None:
+                top_signs = s_sub.index_select(0, top_indices)
 
             # Gather top-k primitives (or reuse preselected factors when provided).
             if preselected is not None:
@@ -497,6 +515,8 @@ class PrimitiveBank(nn.Module):
                 if top_weights.numel() != top_k:
                     tw_sub = top_weights[:top_k]
                     top_weights = tw_sub / (tw_sub.sum().detach() + 1e-8)
+                if top_signs is not None and top_signs.numel() != top_k:
+                    top_signs = top_signs[:top_k]
                 # Quantize preselected (can't use bank cache for these)
                 A_sel, B_sel, scale_A, scale_B = self._quantize_weights(A_sel, B_sel)
             else:
@@ -510,9 +530,11 @@ class PrimitiveBank(nn.Module):
         x, scale_x, Qb = self._quantize_input(x)
 
         # Compute sqrt(weight) in fp32 so 1e-8 never underflows to 0 in fp16 (NaN grad).
+        # Apply optional signs on B_sel only so (bias * sqrt_w) @ (B * sqrt_w * sign) = w * sign * (bias @ B).
         sqrt_w = torch.sqrt(top_weights + 1e-8).to(dtype=A_sel.dtype)
         A_sel = A_sel * sqrt_w[:, None, None]
-        B_sel = B_sel * sqrt_w[:, None, None]
+        b_w = (sqrt_w * top_signs.to(dtype=A_sel.dtype)) if top_signs is not None else sqrt_w
+        B_sel = B_sel * b_w[:, None, None]
 
         # A_cat: (d_in, k*r), B_cat: (k*r, d_out)
         A_cat = A_sel.permute(1, 0, 2).contiguous().view(self.d_in, top_k * rank)
@@ -544,21 +566,25 @@ class PrimitiveBank(nn.Module):
         active_rank: Optional[int] = None,
         active_primitives: Optional[int] = None,
         mode: str = "auto",
+        signs: Optional[torch.Tensor] = None,
     ) -> Dict[str, object]:
         """
         Offline-fold a static primitive composition into contiguous low-rank
         (or dense) linear weights matching `forward_topk_fused()` eval math.
 
-        Bakes `sqrt_w`, `latent_scale`, and `latent_bias` (plus ternary weight
-        quantization when enabled) so inference runs plain `F.linear` calls with
-        zero runtime topk/index_select/sqrt/latent-scale overhead.
+        Bakes `sqrt_w`, `signs`, `latent_scale`, and `latent_bias` (plus ternary
+        weight quantization when enabled) so inference runs plain `F.linear`
+        calls with zero runtime topk/index_select/sqrt/latent-scale overhead.
         """
         if mode not in ("auto", "low_rank", "dense"):
             raise ValueError(f"Unknown fold mode: {mode}. Use 'auto', 'low_rank', or 'dense'.")
 
         active_n = self.n_primitives
+        s_sub = signs
         if active_primitives is not None and active_primitives < self.n_primitives:
             active_n = max(1, int(active_primitives))
+            if s_sub is not None:
+                s_sub = s_sub[:active_n]
 
         w_sub = weights[:active_n]
         if top_k is None or top_k >= active_n:
@@ -566,11 +592,13 @@ class PrimitiveBank(nn.Module):
             top_indices = torch.arange(active_n, device=self.A.device, dtype=torch.long)
             tw_f = w_sub.float()
             top_weights = tw_f / (tw_f.sum() + 1e-8) if active_n < self.n_primitives else tw_f
+            top_signs = s_sub
         else:
             k = max(1, int(top_k))
             top_weights, top_indices = torch.topk(w_sub, k, sorted=False)
             tw_f = top_weights.float()
             top_weights = tw_f / (tw_f.sum() + 1e-8)
+            top_signs = s_sub.index_select(0, top_indices) if s_sub is not None else None
 
         A_sel = self.A.index_select(0, top_indices)
         B_sel = self.B.index_select(0, top_indices)
@@ -590,8 +618,9 @@ class PrimitiveBank(nn.Module):
 
         out_dtype = A_sel.dtype
         sqrt_w = torch.sqrt(top_weights + 1e-8)  # (k,) fp32
+        b_scale = (sqrt_w * top_signs.float()) if top_signs is not None else sqrt_w
         A_scaled = A_sel.float() * sqrt_w[:, None, None] * scale.float()[None, None, :]
-        B_scaled = B_sel.float() * sqrt_w[:, None, None]
+        B_scaled = B_sel.float() * b_scale[:, None, None]
 
         A_cat = A_scaled.permute(1, 0, 2).contiguous().view(self.d_in, k * rank)
         B_cat = B_scaled.contiguous().view(k * rank, self.d_out)
@@ -628,7 +657,8 @@ class PrimitiveBank(nn.Module):
         top_k: int,
         active_rank: Optional[int] = None,
         top_indices: Optional[torch.Tensor] = None,
-        active_primitives: Optional[int] = None
+        active_primitives: Optional[int] = None,
+        signs: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """
         Truly sparse forward: only compute selected top-k primitive outputs.
@@ -650,11 +680,14 @@ class PrimitiveBank(nn.Module):
             bias = self.latent_bias
 
         # Support active primitive scheduling
+        s_sub = signs
         if active_primitives is not None and active_primitives < self.n_primitives:
             active_primitives = max(1, active_primitives)
             A = A[:active_primitives]
             B = B[:active_primitives]
             weights = weights[:active_primitives]
+            if s_sub is not None:
+                s_sub = s_sub[:active_primitives]
             top_k = min(top_k, active_primitives)
 
         if top_indices is None:
@@ -664,6 +697,8 @@ class PrimitiveBank(nn.Module):
             top_k = top_indices.numel()
         tw_f = top_weights.float()
         top_weights = (tw_f / (tw_f.sum().detach() + 1e-8)).to(dtype=weights.dtype)
+        if s_sub is not None:
+            top_weights = top_weights * s_sub.index_select(0, top_indices).to(dtype=top_weights.dtype)
 
         # Only gather the selected primitives (use cache if available)
         A_sel, B_sel, scale_A, scale_B = self._quantize_weights_or_cache(top_indices)
@@ -695,7 +730,8 @@ class PrimitiveBank(nn.Module):
         weights: torch.Tensor,
         top_k: Optional[int] = None,
         active_rank: Optional[int] = None,
-        active_primitives: Optional[int] = None
+        active_primitives: Optional[int] = None,
+        signs: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """
         Faster forward: compute all outputs once, then mix.
@@ -708,14 +744,18 @@ class PrimitiveBank(nn.Module):
             weights: Composition weights (n_primitives,) - already softmaxed
             top_k: If provided, only use top_k primitives (sparse composition)
             active_rank: If provided, only use first active_rank dimensions of rank
+            signs: Optional per-primitive sign multipliers in [-1, 1]
 
         Returns:
             Output tensor (batch, seq, d_out)
         """
         # Support active primitive scheduling (slice weights and clamp top_k)
+        s_sub = signs
         if active_primitives is not None and active_primitives < self.n_primitives:
             active_primitives = max(1, active_primitives)
             weights = weights[:active_primitives]
+            if s_sub is not None:
+                s_sub = s_sub[:active_primitives]
             if top_k is not None:
                 top_k = min(top_k, active_primitives)
 
@@ -727,7 +767,8 @@ class PrimitiveBank(nn.Module):
                 weights,
                 top_k=top_k,
                 active_rank=active_rank,
-                active_primitives=active_primitives
+                active_primitives=active_primitives,
+                signs=s_sub,
             )
 
         # Dense path: use fused low-rank GEMMs instead of materializing (B, T, P, d_out).
@@ -737,6 +778,7 @@ class PrimitiveBank(nn.Module):
             top_k=n_primitives,
             active_rank=active_rank,
             active_primitives=active_primitives,
+            signs=s_sub,
         )
 
     def _forward_loop(
@@ -1042,13 +1084,17 @@ class LayerCompositionWeights(nn.Module):
         n_primitives: int,
         top_k: int,
         layer_idx: int,
-        temperature: float = 1.0
+        temperature: float = 1.0,
+        composition_mode: str = "softmax",
     ):
         super().__init__()
+        if composition_mode not in ("softmax", "signed"):
+            raise ValueError(f"Unknown composition_mode: {composition_mode}. Use 'softmax' or 'signed'.")
         self.n_primitives = n_primitives
         self.top_k = top_k
         self.layer_idx = layer_idx
         self.temperature = temperature
+        self.composition_mode = composition_mode
 
         # Learnable logits for fc1 and fc2
         # Initialize uniformly to start with diverse usage
@@ -1059,6 +1105,18 @@ class LayerCompositionWeights(nn.Module):
         nn.init.normal_(self.fc1_logits, mean=0, std=0.01)
         nn.init.normal_(self.fc2_logits, mean=0, std=0.01)
 
+        if composition_mode == "signed":
+            # Layer-specific balanced ±1.5 initialization breaks cross-layer
+            # symmetry inside shared bands while keeping smooth tanh gradients.
+            gen = torch.Generator().manual_seed(1000 + layer_idx * 37)
+            s1 = torch.where(torch.rand(n_primitives, generator=gen) > 0.5, 1.5, -1.5)
+            s2 = torch.where(torch.rand(n_primitives, generator=gen) > 0.5, 1.5, -1.5)
+            self.fc1_sign_logits = nn.Parameter(s1)
+            self.fc2_sign_logits = nn.Parameter(s2)
+        else:
+            self.register_parameter("fc1_sign_logits", None)
+            self.register_parameter("fc2_sign_logits", None)
+
     def get_fc1_weights(self) -> torch.Tensor:
         """Get softmax weights for fc1 composition."""
         return F.softmax(self.fc1_logits / self.temperature, dim=0)
@@ -1066,6 +1124,18 @@ class LayerCompositionWeights(nn.Module):
     def get_fc2_weights(self) -> torch.Tensor:
         """Get softmax weights for fc2 composition."""
         return F.softmax(self.fc2_logits / self.temperature, dim=0)
+
+    def get_fc1_signs(self) -> Optional[torch.Tensor]:
+        """Get signed multipliers in (-1, 1) for fc1 composition, or None."""
+        if self.composition_mode == "signed" and self.fc1_sign_logits is not None:
+            return torch.tanh(self.fc1_sign_logits)
+        return None
+
+    def get_fc2_signs(self) -> Optional[torch.Tensor]:
+        """Get signed multipliers in (-1, 1) for fc2 composition, or None."""
+        if self.composition_mode == "signed" and self.fc2_sign_logits is not None:
+            return torch.tanh(self.fc2_sign_logits)
+        return None
 
     def get_fc1_logits(self) -> torch.Tensor:
         """Get raw fc1 logits (for top-k selection)."""

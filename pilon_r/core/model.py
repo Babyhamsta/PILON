@@ -268,6 +268,7 @@ class TransformerBlock(nn.Module):
         exit_threshold: float = 0.5,
         # Ternary stability
         use_subln: bool = False,
+        composition_mode: str = "softmax",
         # Phase C: Attention variant
         attention_type: str = "standard_mha",
         attn_primitive_banks: Optional[AttentionPrimitiveBanks] = None,
@@ -332,6 +333,7 @@ class TransformerBlock(nn.Module):
             forward_fast_mode=forward_fast_mode,
             forward_fast_min_topk=forward_fast_min_topk,
             use_subln=use_subln,
+            composition_mode=composition_mode,
         )
 
         self.dropout = nn.Dropout(dropout)
@@ -599,6 +601,11 @@ class PILONTransformer(nn.Module):
                 enable_early_exit=config.enable_early_exit,
                 exit_threshold=config.exit_threshold,
                 use_subln=use_subln,
+                composition_mode=(
+                    config.primitive_config.composition_mode
+                    if config.ffn_type == "compositional"
+                    else "softmax"
+                ),
                 # Phase C attention params
                 attention_type=config.attention_type,
                 attn_primitive_banks=self.attn_primitive_banks,

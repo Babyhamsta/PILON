@@ -66,6 +66,8 @@ class PrimitiveConfig:
 
     # Static composition (no input-dependent routing)
     composition_type: str = "static_per_layer"
+    # Composition weight mode: "softmax" (convex hull) or "signed" (softmax * tanh(sign_logits))
+    composition_mode: str = "softmax"
 
     # Softmax temperature for composition weights
     temperature: float = 1.0
