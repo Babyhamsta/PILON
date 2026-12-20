@@ -23,7 +23,73 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from pilon_r.core.primitives import PrimitiveBank
+from pilon_r.core.primitives import PrimitiveBank, _RMSNorm
+
+
+# ---------------------------------------------------------------------------
+# Rotary Positional Embeddings (RoPE)
+# ---------------------------------------------------------------------------
+
+class RotaryEmbedding(nn.Module):
+    """
+    Rotary Positional Embedding (RoPE) with fp32 sin/cos caching and dynamic
+    length extension. Supports both (B, H, T, D) and (B, T, H, D) layouts.
+    """
+
+    def __init__(self, d_head: int, max_seq_len: int = 2048, base: float = 10000.0):
+        super().__init__()
+        if d_head % 2 != 0:
+            raise ValueError(f"RoPE requires even d_head, got {d_head}")
+        self.d_head = d_head
+        self.base = base
+        inv_freq = 1.0 / (base ** (torch.arange(0, d_head, 2, dtype=torch.float32) / d_head))
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
+        self._build_cache(max_seq_len)
+
+    def _build_cache(self, seq_len: int) -> None:
+        t = torch.arange(seq_len, device=self.inv_freq.device, dtype=torch.float32)
+        freqs = torch.outer(t, self.inv_freq)
+        emb = torch.cat((freqs, freqs), dim=-1)  # (T, d_head)
+        self.register_buffer("cos_cached", emb.cos(), persistent=False)
+        self.register_buffer("sin_cached", emb.sin(), persistent=False)
+
+    def _get_cos_sin(self, total_len: int, device: torch.device, dtype: torch.dtype) -> Tuple[torch.Tensor, torch.Tensor]:
+        if total_len > self.cos_cached.size(0) or self.cos_cached.device != device:
+            new_len = max(total_len, self.cos_cached.size(0))
+            t = torch.arange(new_len, device=device, dtype=torch.float32)
+            freqs = torch.outer(t, self.inv_freq.to(device=device))
+            emb = torch.cat((freqs, freqs), dim=-1)
+            self.cos_cached = emb.cos()
+            self.sin_cached = emb.sin()
+        return self.cos_cached[:total_len].to(dtype=dtype), self.sin_cached[:total_len].to(dtype=dtype)
+
+    @staticmethod
+    def _rotate_half(x: torch.Tensor) -> torch.Tensor:
+        d = x.size(-1) // 2
+        return torch.cat((-x[..., d:], x[..., :d]), dim=-1)
+
+    def apply(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        offset: int = 0,
+        seq_dim: int = 2,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        seq_len = q.size(seq_dim)
+        cos, sin = self._get_cos_sin(offset + seq_len, q.device, q.dtype)
+        cos = cos[offset:offset + seq_len]
+        sin = sin[offset:offset + seq_len]
+        if seq_dim == 2:
+            cos = cos.unsqueeze(0).unsqueeze(0)
+            sin = sin.unsqueeze(0).unsqueeze(0)
+        elif seq_dim == 1:
+            cos = cos.unsqueeze(0).unsqueeze(2)
+            sin = sin.unsqueeze(0).unsqueeze(2)
+        else:
+            raise ValueError(f"Unsupported seq_dim={seq_dim}")
+        q_rot = q * cos + self._rotate_half(q) * sin
+        k_rot = k * cos + self._rotate_half(k) * sin
+        return q_rot, k_rot
 
 
 # ---------------------------------------------------------------------------
@@ -186,6 +252,8 @@ class CompositionalMHA(nn.Module):
         composition_weights: Optional[AttentionCompositionWeights] = None,
         top_k: int = 4,
         layer_idx: int = 0,
+        pos_encoding: str = "learned",
+        use_qk_norm: bool = False,
     ):
         super().__init__()
         if attn_primitive_banks is None:
@@ -199,9 +267,15 @@ class CompositionalMHA(nn.Module):
         self.scale = d_head ** -0.5
         self.top_k = top_k
         self.layer_idx = layer_idx
+        self.pos_encoding = pos_encoding
+        self.use_qk_norm = use_qk_norm
 
         self.attn_banks = attn_primitive_banks
         self.composition_weights = composition_weights
+
+        self.q_norm = _RMSNorm(d_head) if use_qk_norm else None
+        self.k_norm = _RMSNorm(d_head) if use_qk_norm else None
+        self.rope = RotaryEmbedding(d_head, max_seq_len=max_seq_len) if pos_encoding == "rope" else None
 
         # Output projection is standard (not compositional)
         self.out_proj = nn.Linear(n_heads * d_head, d_model, bias=False)
@@ -248,13 +322,21 @@ class CompositionalMHA(nn.Module):
         k = k.view(batch_size, seq_len, self.n_heads, self.d_head).transpose(1, 2)
         v = v.view(batch_size, seq_len, self.n_heads, self.d_head).transpose(1, 2)
 
-        # KV cache: concatenate with past keys/values
+        if self.q_norm is not None:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+
+        # KV cache: apply RoPE at past_len offset before concatenating with past keys/values
         past_len = 0
         if past_kv is not None:
             past_k, past_v = past_kv
             past_len = past_k.size(2)
+            if self.rope is not None:
+                q, k = self.rope.apply(q, k, offset=past_len, seq_dim=2)
             k = torch.cat([past_k, k], dim=2)
             v = torch.cat([past_v, v], dim=2)
+        elif self.rope is not None:
+            q, k = self.rope.apply(q, k, offset=0, seq_dim=2)
 
         present = (k, v) if use_cache else None
 
@@ -284,7 +366,8 @@ class CompositionalMHA(nn.Module):
                 if pad_mask is not None:
                     if pad_mask.dtype != attn_mask.dtype:
                         pad_mask = pad_mask.to(dtype=attn_mask.dtype)
-                    attn_mask = attn_mask + pad_mask
+                    pad_mask = pad_mask.clamp(min=min_val)
+                    attn_mask = torch.minimum(attn_mask, pad_mask)
 
             out = F.scaled_dot_product_attention(
                 q, k, v,
@@ -343,6 +426,31 @@ class CompositionalMHA(nn.Module):
 # Gated Linear Recurrence
 # ---------------------------------------------------------------------------
 
+def _extract_valid_token_mask(
+    attention_mask: Optional[torch.Tensor],
+    batch_size: int,
+    seq_len: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> Optional[torch.Tensor]:
+    """Convert 2D 0/1 or 4D additive attention mask to (B, T, 1, 1) valid-token mask."""
+    if attention_mask is None:
+        return None
+    if attention_mask.dim() == 4:
+        # Additive mask: (B, 1, Q, K) -> allowed entries are == 0 (or > -1)
+        # Take the last key-dimension slice matching seq_len.
+        m = attention_mask[:, 0, -1, -seq_len:]
+        valid = (m >= -0.5).to(device=device, dtype=dtype)
+    elif attention_mask.dim() == 2:
+        m = attention_mask[:, -seq_len:]
+        valid = (m > 0.5).to(device=device, dtype=dtype)
+    else:
+        return None
+    if valid.shape != (batch_size, seq_len):
+        return None
+    return valid.view(batch_size, seq_len, 1, 1)
+
+
 class GatedLinearRecurrence(nn.Module):
     """
     Gated linear recurrence for token mixing (RWKV-inspired).
@@ -362,12 +470,19 @@ class GatedLinearRecurrence(nn.Module):
         d_head: int,
         dropout: float = 0.0,
         max_seq_len: int = 512,
+        pos_encoding: str = "learned",
+        use_qk_norm: bool = False,
     ):
         super().__init__()
         self.d_model = d_model
         self.n_heads = n_heads
         self.d_head = d_head
         self.hidden_dim = n_heads * d_head
+        self.pos_encoding = pos_encoding
+        self.use_qk_norm = use_qk_norm
+        self.q_norm = _RMSNorm(d_head) if use_qk_norm else None
+        self.k_norm = _RMSNorm(d_head) if use_qk_norm else None
+        self.rope = RotaryEmbedding(d_head, max_seq_len=max_seq_len) if pos_encoding == "rope" else None
 
         # Standard projections
         self.q_proj = nn.Linear(d_model, self.hidden_dim, bias=False)
@@ -394,7 +509,8 @@ class GatedLinearRecurrence(nn.Module):
         # RMSNorm on flattened recurrence output to stabilize gradient flow
         # into downstream ternary FFN. Without this, recurrence state
         # accumulation can produce values that cause NaN in STE backward.
-        self.recurrence_norm = nn.RMSNorm(self.hidden_dim)
+        # Use fp32-accum _RMSNorm to avoid nn.RMSNorm bf16/fp32 fused-dispatch warnings.
+        self.recurrence_norm = _RMSNorm(self.hidden_dim)
 
         self.dropout = nn.Dropout(dropout)
 
@@ -412,6 +528,7 @@ class GatedLinearRecurrence(nn.Module):
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
+        valid_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Parallel linear recurrence via flash-linear-attention's chunk_gla kernel.
@@ -438,6 +555,9 @@ class GatedLinearRecurrence(nn.Module):
             self.gate_proj(x).view(batch_size, seq_len, self.n_heads, self.d_head)
         )
         k_gated = k * gate  # (B, T, H, K)
+        if valid_mask is not None:
+            k_gated = k_gated * valid_mask.to(dtype=k_gated.dtype)
+            log_decay = log_decay * valid_mask.to(dtype=log_decay.dtype)
 
         # chunk_gla handles the full recurrence with proper numerics
         # q, k, v: (B, T, H, K/V), g: (B, T, H, K) — log-space forget gate
@@ -446,7 +566,7 @@ class GatedLinearRecurrence(nn.Module):
             k=k_gated.contiguous(),
             v=v.contiguous(),
             g=log_decay.contiguous(),
-            scale=1.0,  # We handle scaling ourselves
+            scale=self.d_head ** -0.5,
             output_final_state=True,
         )
         # out: (B, T, H, V), final_state: (B, H, K, V)
@@ -460,6 +580,7 @@ class GatedLinearRecurrence(nn.Module):
         k: torch.Tensor,
         v: torch.Tensor,
         initial_state: torch.Tensor,
+        valid_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Sequential/recurrent fallback for incremental generation."""
         from fla.ops.gla import fused_recurrent_gla
@@ -473,13 +594,16 @@ class GatedLinearRecurrence(nn.Module):
             self.gate_proj(x).view(batch_size, seq_len, self.n_heads, self.d_head)
         )
         k_gated = k * gate
+        if valid_mask is not None:
+            k_gated = k_gated * valid_mask.to(dtype=k_gated.dtype)
+            log_decay = log_decay * valid_mask.to(dtype=log_decay.dtype)
 
         out, final_state = fused_recurrent_gla(
             q=q.contiguous(),
             k=k_gated.contiguous(),
             v=v.contiguous(),
             gk=log_decay.contiguous(),
-            scale=1.0,
+            scale=self.d_head ** -0.5,
             initial_state=initial_state,
             output_final_state=True,
         )
@@ -491,6 +615,7 @@ class GatedLinearRecurrence(nn.Module):
         attention_mask: Optional[torch.Tensor] = None,
         past_kv: Optional[torch.Tensor] = None,
         use_cache: bool = False,
+        past_len: int = 0,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         batch_size, seq_len, _ = x.shape
 
@@ -498,13 +623,19 @@ class GatedLinearRecurrence(nn.Module):
         q = self.q_proj(x).view(batch_size, seq_len, self.n_heads, self.d_head)
         k = self.k_proj(x).view(batch_size, seq_len, self.n_heads, self.d_head)
         v = self.v_proj(x).view(batch_size, seq_len, self.n_heads, self.d_head)
+        if self.q_norm is not None:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+        if self.rope is not None:
+            q, k = self.rope.apply(q, k, offset=past_len, seq_dim=1)
+        valid_mask = _extract_valid_token_mask(attention_mask, batch_size, seq_len, x.device, x.dtype)
 
         if past_kv is not None:
             # Incremental generation: use sequential path (typically T=1)
-            out, state = self._forward_sequential(x, q, k, v, past_kv)
+            out, state = self._forward_sequential(x, q, k, v, past_kv, valid_mask=valid_mask)
         else:
             # Training / prefill: use parallel path (torch.compile friendly)
-            out, state = self._forward_parallel(x, q, k, v)
+            out, state = self._forward_parallel(x, q, k, v, valid_mask=valid_mask)
 
         # Flatten heads: (B, T, H*D)
         out = out.reshape(batch_size, seq_len, self.hidden_dim)
@@ -549,6 +680,8 @@ class CompositionalGatedRecurrence(nn.Module):
         composition_weights: Optional["CompositionalRecurrenceWeights"] = None,
         top_k: int = 4,
         layer_idx: int = 0,
+        pos_encoding: str = "learned",
+        use_qk_norm: bool = False,
     ):
         super().__init__()
         if attn_primitive_banks is None:
@@ -562,6 +695,11 @@ class CompositionalGatedRecurrence(nn.Module):
         self.hidden_dim = n_heads * d_head
         self.top_k = top_k
         self.layer_idx = layer_idx
+        self.pos_encoding = pos_encoding
+        self.use_qk_norm = use_qk_norm
+        self.q_norm = _RMSNorm(d_head) if use_qk_norm else None
+        self.k_norm = _RMSNorm(d_head) if use_qk_norm else None
+        self.rope = RotaryEmbedding(d_head, max_seq_len=max_seq_len) if pos_encoding == "rope" else None
 
         self.attn_banks = attn_primitive_banks
         self.composition_weights = composition_weights
@@ -577,7 +715,8 @@ class CompositionalGatedRecurrence(nn.Module):
         nn.init.xavier_uniform_(self.output_gate.weight)
         nn.init.xavier_uniform_(self.out_proj.weight)
 
-        self.recurrence_norm = nn.RMSNorm(self.hidden_dim)
+        # Use fp32-accum _RMSNorm to avoid nn.RMSNorm bf16/fp32 fused-dispatch warnings.
+        self.recurrence_norm = _RMSNorm(self.hidden_dim)
         self.dropout = nn.Dropout(dropout)
 
     @torch.compiler.disable
@@ -587,6 +726,7 @@ class CompositionalGatedRecurrence(nn.Module):
         attention_mask: Optional[torch.Tensor] = None,
         past_kv: Optional[torch.Tensor] = None,
         use_cache: bool = False,
+        past_len: int = 0,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         batch_size, seq_len, _ = x.shape
 
@@ -613,6 +753,11 @@ class CompositionalGatedRecurrence(nn.Module):
         k = k.view(batch_size, seq_len, self.n_heads, self.d_head)
         v = v.view(batch_size, seq_len, self.n_heads, self.d_head)
         gate = gate.view(batch_size, seq_len, self.n_heads, self.d_head)
+        if self.q_norm is not None:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+        if self.rope is not None:
+            q, k = self.rope.apply(q, k, offset=past_len, seq_dim=1)
 
         # Griffin-style log-space decay, broadcast to per-key-dim for GLA
         log_decay = -F.softplus(self.decay_proj(x))  # (B, T, H)
@@ -620,6 +765,10 @@ class CompositionalGatedRecurrence(nn.Module):
 
         # Apply input gate to k (GLA folds gating into k)
         k_gated = k * torch.sigmoid(gate)
+        valid_mask = _extract_valid_token_mask(attention_mask, batch_size, seq_len, x.device, x.dtype)
+        if valid_mask is not None:
+            k_gated = k_gated * valid_mask.to(dtype=k_gated.dtype)
+            log_decay = log_decay * valid_mask.to(dtype=log_decay.dtype)
 
         if past_kv is not None:
             # Incremental generation
@@ -629,7 +778,7 @@ class CompositionalGatedRecurrence(nn.Module):
                 k=k_gated.contiguous(),
                 v=v.contiguous(),
                 gk=log_decay.contiguous(),
-                scale=1.0,
+                scale=self.d_head ** -0.5,
                 initial_state=past_kv,
                 output_final_state=True,
             )
@@ -641,7 +790,7 @@ class CompositionalGatedRecurrence(nn.Module):
                 k=k_gated.contiguous(),
                 v=v.contiguous(),
                 g=log_decay.contiguous(),
-                scale=1.0,
+                scale=self.d_head ** -0.5,
                 output_final_state=True,
             )
 
@@ -741,6 +890,8 @@ class HybridAttention(nn.Module):
         n_layers: int = 8,
         bands: Optional[List[Dict]] = None,
         hybrid_config: Optional[Dict] = None,
+        pos_encoding: str = "learned",
+        use_qk_norm: bool = False,
     ):
         super().__init__()
         self.layer_idx = layer_idx
@@ -769,6 +920,8 @@ class HybridAttention(nn.Module):
                 d_head=d_head,
                 dropout=dropout,
                 max_seq_len=max_seq_len,
+                pos_encoding=pos_encoding,
+                use_qk_norm=use_qk_norm,
             )
         else:
             from pilon_r.core.model import MultiHeadAttention
@@ -778,6 +931,8 @@ class HybridAttention(nn.Module):
                 d_head=d_head,
                 dropout=dropout,
                 max_seq_len=max_seq_len,
+                pos_encoding=pos_encoding,
+                use_qk_norm=use_qk_norm,
             )
 
     @staticmethod
@@ -806,7 +961,10 @@ class HybridAttention(nn.Module):
         attention_mask: Optional[torch.Tensor] = None,
         past_kv=None,
         use_cache: bool = False,
+        past_len: int = 0,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, object]]:
+        if isinstance(self.inner, GatedLinearRecurrence):
+            return self.inner(x, attention_mask=attention_mask, past_kv=past_kv, use_cache=use_cache, past_len=past_len)
         return self.inner(x, attention_mask=attention_mask, past_kv=past_kv, use_cache=use_cache)
 
 
@@ -832,6 +990,8 @@ def create_attention(
     hybrid_config: Optional[Dict] = None,
     # Band config (for hybrid and compositional)
     bands: Optional[List[Dict]] = None,
+    pos_encoding: str = "learned",
+    use_qk_norm: bool = False,
 ) -> nn.Module:
     """
     Factory function for attention modules.
@@ -868,6 +1028,8 @@ def create_attention(
             d_head=d_head,
             dropout=dropout,
             max_seq_len=max_seq_len,
+            pos_encoding=pos_encoding,
+            use_qk_norm=use_qk_norm,
         )
 
     elif attention_type == "compositional_mha":
@@ -892,6 +1054,8 @@ def create_attention(
             composition_weights=comp_weights,
             top_k=attn_top_k,
             layer_idx=layer_idx,
+            pos_encoding=pos_encoding,
+            use_qk_norm=use_qk_norm,
         )
 
     elif attention_type == "gated_recurrence":
@@ -901,6 +1065,8 @@ def create_attention(
             d_head=d_head,
             dropout=dropout,
             max_seq_len=max_seq_len,
+            pos_encoding=pos_encoding,
+            use_qk_norm=use_qk_norm,
         )
 
     elif attention_type == "compositional_recurrence":
@@ -924,6 +1090,8 @@ def create_attention(
             composition_weights=comp_weights,
             top_k=attn_top_k,
             layer_idx=layer_idx,
+            pos_encoding=pos_encoding,
+            use_qk_norm=use_qk_norm,
         )
 
     elif attention_type == "hybrid":
@@ -937,6 +1105,8 @@ def create_attention(
             n_layers=n_layers,
             bands=bands,
             hybrid_config=hybrid_config,
+            pos_encoding=pos_encoding,
+            use_qk_norm=use_qk_norm,
         )
 
     else:

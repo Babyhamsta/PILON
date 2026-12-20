@@ -36,6 +36,7 @@ from .core.config import (
 from .core.model import PILONTransformer, create_model, create_baseline_model
 from .core.ffn import CompositionalFFN, MoECompositionalFFN
 from .core.data import load_text_dataset, get_tokenizer, create_dataloader
+from .core.muon import _fused_adamw_update, build_pilon_muon_optimizer
 from .core.metrics import Logger, TrainingMetrics
 from .core.early_exit import train_exit_gates
 from .configs.model_360m import get_360m_config, get_360m_training_config
@@ -200,6 +201,29 @@ def get_runtime_top_k(
     return int(max(1, min(n_primitives, top_k_final)))
 
 
+def get_runtime_seq_len(
+    step: int,
+    warmup_steps: int,
+    start_seq_len: Optional[int],
+    target_seq_len: int,
+) -> int:
+    """
+    Discrete-bucket sequence-length warmup (at most 3 shapes to stay
+    torch.compile-friendly and avoid recompiling every step).
+    """
+    if warmup_steps <= 0 or step >= warmup_steps:
+        return target_seq_len
+    start = start_seq_len if start_seq_len is not None else max(64, target_seq_len // 2)
+    start = max(16, min(target_seq_len, int(start)))
+    if start >= target_seq_len:
+        return target_seq_len
+    mid = min(target_seq_len, max(start, ((start * 2) // 64) * 64 or target_seq_len))
+    frac = step / float(max(1, warmup_steps))
+    if frac < 0.5:
+        return start
+    return mid
+
+
 def compute_base_lr(step: int, config: TrainingConfig) -> float:
     if config.total_steps <= 1:
         return config.lr
@@ -219,6 +243,8 @@ def set_composition_requires_grad(model: PILONTransformer, requires_grad: bool) 
         ffn = layer.ffn
         if hasattr(ffn, "composition_weights"):
             ffn.composition_weights.requires_grad_(requires_grad)
+        if hasattr(ffn, "expert_compositions"):
+            ffn.expert_compositions.requires_grad_(requires_grad)
 
 
 def set_primitive_requires_grad(model: PILONTransformer, requires_grad: bool) -> None:
@@ -591,47 +617,49 @@ class SparseAwareAdamW(Optimizer):
             )
 
         grad_eps = float(group.get("grad_eps", 0.0))
+        # Branchless GPU-only masked update (zero host-device syncs).
         row_active = grad.detach().abs().reshape(param.size(0), -1).amax(dim=1) > grad_eps
-        if not bool(row_active.any()):
-            return
+        mask = row_active.view(param.size(0), *([1] * (param.ndim - 1)))
 
         lr = float(group["lr"])
         beta1, beta2 = group["betas"]
         eps = float(group["eps"])
         weight_decay = float(group["weight_decay"])
 
-        active_rows = torch.nonzero(row_active, as_tuple=False).squeeze(-1)
         exp_avg = state["exp_avg"]
         exp_avg_sq = state["exp_avg_sq"]
         step_row = state["step_row"]
 
-        grad_sel = grad.index_select(0, active_rows).to(dtype=exp_avg.dtype)
-        exp_avg_sel = exp_avg.index_select(0, active_rows)
-        exp_avg_sq_sel = exp_avg_sq.index_select(0, active_rows)
+        grad_f = grad.to(dtype=exp_avg.dtype)
+        step_new = step_row + row_active.to(dtype=step_row.dtype)
+        step_row.copy_(step_new)
+        # Compute bias corrections in fp32 so half-precision params don't lose precision or NaN.
+        step_safe = step_new.clamp(min=1).to(dtype=torch.float32)
 
-        step_sel = step_row.index_select(0, active_rows) + 1
-        step_row.index_copy_(0, active_rows, step_sel)
+        exp_avg_new = exp_avg * beta1 + grad_f * (1.0 - beta1)
+        exp_avg_sq_new = exp_avg_sq * beta2 + (grad_f * grad_f) * (1.0 - beta2)
+        exp_avg.copy_(torch.where(mask, exp_avg_new, exp_avg))
+        exp_avg_sq.copy_(torch.where(mask, exp_avg_sq_new, exp_avg_sq))
 
-        exp_avg_sel.mul_(beta1).add_(grad_sel, alpha=1.0 - beta1)
-        exp_avg_sq_sel.mul_(beta2).addcmul_(grad_sel, grad_sel, value=1.0 - beta2)
+        bc1 = (1.0 - beta1 ** step_safe).to(dtype=exp_avg.dtype)
+        bc2_sqrt = torch.sqrt(1.0 - beta2 ** step_safe).to(dtype=exp_avg.dtype)
+        while bc1.ndim < exp_avg.ndim:
+            bc1 = bc1.unsqueeze(-1)
+            bc2_sqrt = bc2_sqrt.unsqueeze(-1)
 
-        exp_avg.index_copy_(0, active_rows, exp_avg_sel)
-        exp_avg_sq.index_copy_(0, active_rows, exp_avg_sq_sel)
+        param_decayed = param.data * (1.0 - lr * weight_decay) if weight_decay != 0.0 else param.data
+        denom = exp_avg_sq_new.sqrt().div_(bc2_sqrt).add_(eps)
+        param_new = param_decayed - (exp_avg_new / denom) * (lr / bc1)
+        param.data.copy_(torch.where(mask, param_new, param.data))
 
-        param_sel = param.data.index_select(0, active_rows)
-        if weight_decay != 0.0:
-            param_sel.mul_(1.0 - lr * weight_decay)
-
-        bias_correction1 = 1.0 - beta1 ** step_sel.to(dtype=exp_avg_sel.dtype)
-        bias_correction2 = 1.0 - beta2 ** step_sel.to(dtype=exp_avg_sel.dtype)
-        while bias_correction1.ndim < exp_avg_sel.ndim:
-            bias_correction1 = bias_correction1.unsqueeze(-1)
-            bias_correction2 = bias_correction2.unsqueeze(-1)
-
-        denom = exp_avg_sq_sel.sqrt().div_(torch.sqrt(bias_correction2)).add_(eps)
-        update = (exp_avg_sel / denom) * (lr / bias_correction1)
-        param_sel.add_(-update)
-        param.data.index_copy_(0, active_rows, param_sel)
+    def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
+        """Restore optimizer state while keeping integer step_row counters as torch.long."""
+        super().load_state_dict(state_dict)
+        for state in self.state.values():
+            if "step_row" in state and torch.is_tensor(state["step_row"]):
+                state["step_row"] = state["step_row"].to(dtype=torch.long)
+            if "step" in state and torch.is_tensor(state["step"]):
+                state["step"] = state["step"].to(dtype=torch.float32)
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -641,19 +669,26 @@ class SparseAwareAdamW(Optimizer):
                 loss = closure()
 
         for group in self.param_groups:
+            # Skip frozen / warmup-zero-LR groups so Adam state & step counters aren't corrupted.
+            if float(group["lr"]) == 0.0:
+                continue
             row_sparse = bool(group.get("row_sparse", False))
-            for param in group["params"]:
-                if param.grad is None:
-                    continue
-                grad = param.grad
-                if grad.is_sparse:
-                    grad = grad.coalesce().to_dense()
-
-                state = self.state[param]
-                if row_sparse and param.ndim >= 2:
-                    self._row_sparse_update(param, grad, group, state)
-                else:
-                    self._dense_update(param, grad, group, state)
+            if row_sparse:
+                dense_fallback = []
+                for param in group["params"]:
+                    if param.grad is None:
+                        continue
+                    grad = param.grad
+                    if grad.is_sparse:
+                        grad = grad.coalesce().to_dense()
+                    if param.ndim >= 2:
+                        self._row_sparse_update(param, grad, group, self.state[param])
+                    else:
+                        dense_fallback.append(param)
+                if dense_fallback:
+                    _fused_adamw_update(dense_fallback, group, self.state)
+            else:
+                _fused_adamw_update(group["params"], group, self.state)
 
         return loss
 
@@ -670,7 +705,7 @@ def build_optimizer(
     for name, param in model.named_parameters():
         if "primitive_banks" in name:
             primitive_params.append(param)
-        elif "composition_weights" in name:
+        elif "composition_weights" in name or "expert_compositions" in name:
             composition_params.append(param)
         else:
             base_params.append(param)
@@ -715,12 +750,13 @@ def apply_phase_lrs(optimizer: Optimizer, base_lr: float, phase: int,
         prim_mult = 0.0 if freeze_primitives_phase2 else 0.5
         multipliers = {"primitives": prim_mult, "composition": 1.0, "base": 0.75}
     else:
-        prim_mult = 0.0 if freeze_primitives_phase2 else 0.25
-        multipliers = {"primitives": prim_mult, "composition": 0.5, "base": 0.5}
+        # Phase 3: joint fine-tuning (always unfreeze primitives even if frozen in Phase 2)
+        multipliers = {"primitives": 0.25, "composition": 0.5, "base": 0.5}
 
     for group in optimizer.param_groups:
         name = group.get("name", "base")
-        group["lr"] = base_lr * multipliers.get(name, 1.0)
+        lr_scale = float(group.get("lr_scale", 1.0))
+        group["lr"] = base_lr * lr_scale * multipliers.get(name, 1.0)
 
 
 def apply_phase_lrs_with_override(
@@ -736,7 +772,7 @@ def apply_phase_lrs_with_override(
         return
     for group in optimizer.param_groups:
         if group.get("name") == "composition":
-            group["lr"] = base_lr * composition_lr_mult
+            group["lr"] = base_lr * float(group.get("lr_scale", 1.0)) * composition_lr_mult
 
 
 def compute_sparse_lr_multiplier(
@@ -760,8 +796,14 @@ def compute_sparse_lr_multiplier(
         primitive_frac = primitive_k / float(n_primitives)
         activity = expert_frac * primitive_frac
     else:
-        k1 = runtime_top_k_fc1 if runtime_top_k_fc1 is not None else top_k_final
-        k2 = runtime_top_k_fc2 if runtime_top_k_fc2 is not None else top_k_final
+        # None signals dense full-bank mixing (e.g., Phase 1 with phase1_sparse=False),
+        # so do NOT apply a sparse LR boost based on top_k_final.
+        k1 = runtime_top_k_fc1 if runtime_top_k_fc1 is not None else (
+            runtime_top_k if runtime_top_k is not None else n_primitives
+        )
+        k2 = runtime_top_k_fc2 if runtime_top_k_fc2 is not None else (
+            runtime_top_k if runtime_top_k is not None else n_primitives
+        )
         k1 = max(1, min(n_primitives, int(k1)))
         k2 = max(1, min(n_primitives, int(k2)))
         activity = 0.5 * ((k1 / float(n_primitives)) + (k2 / float(n_primitives)))
@@ -785,8 +827,8 @@ def apply_sparse_lr_compensation(optimizer: Optimizer, multiplier: float) -> Non
 
 
 def kl_divergence(student_logits: torch.Tensor, teacher_logits: torch.Tensor, temperature: float = 1.0) -> torch.Tensor:
-    s = F.log_softmax(student_logits / temperature, dim=-1)
-    t = F.softmax(teacher_logits / temperature, dim=-1)
+    s = F.log_softmax(student_logits / temperature, dim=-1).reshape(-1, student_logits.size(-1))
+    t = F.softmax(teacher_logits / temperature, dim=-1).reshape(-1, teacher_logits.size(-1))
     return F.kl_div(s, t, reduction="batchmean") * (temperature ** 2)
 
 
@@ -1050,6 +1092,17 @@ def train_v2(args: argparse.Namespace) -> None:
         train_config.micro_batch_size = args.batch_size
     if args.grad_accum is not None:
         train_config.gradient_accumulation = args.grad_accum
+    if args.steps is not None and args.total_tokens is None:
+        train_config.tokens = (
+            train_config.total_steps
+            * train_config.micro_batch_size
+            * train_config.gradient_accumulation
+            * train_config.max_seq_len
+        )
+    if getattr(args, "pos_encoding", None) is not None:
+        model_config.pos_encoding = args.pos_encoding
+    if getattr(args, "qk_norm", False):
+        model_config.use_qk_norm = True
     if args.dataset is not None:
         train_config.dataset = args.dataset
     if args.save_every is not None:
@@ -1079,6 +1132,14 @@ def train_v2(args: argparse.Namespace) -> None:
             f"use_subln={pc.use_subln}, use_squared_relu={pc.use_squared_relu}"
         )
 
+    # Load tokenizer BEFORE creating the model so custom vocab_size is applied
+    tokenizer = get_tokenizer(getattr(args, 'tokenizer_path', None))
+    if getattr(args, 'tokenizer_path', None):
+        tok_vocab = len(tokenizer)
+        if model_config.vocab_size != tok_vocab:
+            logger.info(f"Updating model_config.vocab_size {model_config.vocab_size} -> {tok_vocab} from custom tokenizer")
+            model_config.vocab_size = tok_vocab
+
     # Build model
     model = create_model(model_config)
     device = args.device
@@ -1103,7 +1164,6 @@ def train_v2(args: argparse.Namespace) -> None:
         # Create dataloader — pre-load into memory for fast multi-epoch iteration.
         # Gate training only needs 5M tokens; streaming re-init per epoch is too slow
         # for large datasets like fineweb-edu (skip + re-download each epoch).
-        tokenizer = get_tokenizer(getattr(args, "tokenizer_path", None))
         logger.info("Loading gate training data (5M tokens)...")
         gate_dataset_stream = load_text_dataset(
             dataset_name=args.dataset or "Elriggs/openwebtext-100k",
@@ -1158,7 +1218,7 @@ def train_v2(args: argparse.Namespace) -> None:
     teacher = None
     if args.teacher_ckpt:
         teacher = create_baseline_model(model_config)
-        ckpt = torch.load(args.teacher_ckpt, map_location="cpu")
+        ckpt = torch.load(args.teacher_ckpt, map_location="cpu", weights_only=False)
         if "model_state_dict" in ckpt:
             teacher.load_state_dict(ckpt["model_state_dict"])
         else:
@@ -1170,7 +1230,6 @@ def train_v2(args: argparse.Namespace) -> None:
         logger.info(f"Loaded teacher from {args.teacher_ckpt}")
 
     # Dataloaders
-    tokenizer = get_tokenizer(getattr(args, 'tokenizer_path', None))
     logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
     train_dataset = load_text_dataset(
         dataset_name=train_config.dataset,
@@ -1231,11 +1290,25 @@ def train_v2(args: argparse.Namespace) -> None:
 
     # Optimizer (created AFTER compile to ensure we capture the right parameters)
     base_lr = compute_base_lr(0, train_config)
-    optimizer = build_optimizer(
-        model,
-        base_lr,
-        primitive_weight_decay=max(0.0, float(args.primitive_weight_decay)),
-    )
+    opt_choice = getattr(args, "optimizer", "adamw")
+    if opt_choice == "muon":
+        optimizer = build_pilon_muon_optimizer(
+            model,
+            base_lr=max(base_lr, train_config.lr),
+            muon_lr=float(getattr(args, "muon_lr", 0.02)),
+            muon_momentum=float(getattr(args, "muon_momentum", 0.95)),
+            primitive_weight_decay=max(0.0, float(args.primitive_weight_decay)),
+        )
+        logger.info(
+            f"Optimizer: PILON Muon (muon_lr={args.muon_lr}, momentum={args.muon_momentum}, "
+            f"adamw_lr={train_config.lr})"
+        )
+    else:
+        optimizer = build_optimizer(
+            model,
+            base_lr,
+            primitive_weight_decay=max(0.0, float(args.primitive_weight_decay)),
+        )
 
     # AMP
     amp_dtype = resolve_autocast_dtype(train_config.precision, device)
@@ -1472,9 +1545,12 @@ def train_v2(args: argparse.Namespace) -> None:
                 if phase == 1:
                     set_primitive_requires_grad(raw_model, True)
                     set_composition_requires_grad(raw_model, False)
-                elif phase >= 2:
+                elif phase == 2:
                     if freeze_primitives_phase2:
                         set_primitive_requires_grad(raw_model, False)
+                    set_composition_requires_grad(raw_model, True)
+                elif phase >= 3:
+                    set_primitive_requires_grad(raw_model, True)
                     set_composition_requires_grad(raw_model, True)
 
                 # Log frozen/trainable param counts for debugging
@@ -1498,7 +1574,7 @@ def train_v2(args: argparse.Namespace) -> None:
                     recompile_phases = False
             prev_phase = phase
 
-            cache_frozen_primitives = phase >= 2 and freeze_primitives_phase2
+            cache_frozen_primitives = phase == 2 and freeze_primitives_phase2
             for layer in raw_model.layers:
                 ffn = layer.ffn
                 if hasattr(ffn, "cache_selected_primitives"):
@@ -1538,37 +1614,53 @@ def train_v2(args: argparse.Namespace) -> None:
             )
             apply_sparse_lr_compensation(optimizer, sparse_lr_mult)
         else:
-            # Simple LR for dense baseline
+            # Simple LR for dense baseline (preserve Muon lr_scale if active)
             for group in optimizer.param_groups:
-                group["lr"] = base_lr
+                group["lr"] = base_lr * float(group.get("lr_scale", 1.0))
 
         tokens_in_step = 0
-        lm_loss_accum = 0.0
-        distill_loss_accum = 0.0
+        lm_loss_accum = None
+        distill_loss_accum = None
         distill_loss_count = 0
-        comp_entropy_loss_accum = 0.0
+        comp_entropy_loss_accum = None
         comp_entropy_loss_count = 0
-        band_diversity_loss_accum = 0.0
+        band_diversity_loss_accum = None
         band_diversity_loss_count = 0
-        hot_tier_bias_loss_accum = 0.0
+        hot_tier_bias_loss_accum = None
         hot_tier_bias_loss_count = 0
-        joint_exit_loss_accum = 0.0
+        joint_exit_loss_accum = None
         joint_exit_loss_count = 0
-        aux_loss_raw_accum = 0.0
-        aux_loss_scaled_accum = 0.0
+        aux_loss_raw_accum = None
         aux_loss_count = 0
         grad_norm_value = 0.0
 
         optimizer.zero_grad(set_to_none=True)
 
-        # Pre-quantize ternary weights once per step (reused across micro-batches)
-        if is_compositional and hasattr(raw_model, 'primitive_banks'):
-            for bank in raw_model.primitive_banks.fc1_banks.values():
-                bank.prepare_q_cache()
-            for bank in raw_model.primitive_banks.fc2_banks.values():
-                bank.prepare_q_cache()
+        cur_seq_len = get_runtime_seq_len(
+            step=step,
+            warmup_steps=int(getattr(args, "seq_len_warmup_steps", 0) or 0),
+            start_seq_len=getattr(args, "seq_len_start", None),
+            target_seq_len=train_config.max_seq_len,
+        )
 
-        for _ in range(grad_accum_steps):
+        for micro_idx in range(grad_accum_steps):
+            # Pre-quantize ternary weights once per micro-batch (reused across
+            # layers sharing a band; invalidated after backward so autograd graph
+            # is never reused across micro-batches).
+            if is_compositional and hasattr(raw_model, 'primitive_banks'):
+                for bank in raw_model.primitive_banks.fc1_banks.values():
+                    bank.prepare_q_cache()
+                for bank in raw_model.primitive_banks.fc2_banks.values():
+                    bank.prepare_q_cache()
+            if getattr(raw_model, "attn_primitive_banks", None) is not None:
+                ab = raw_model.attn_primitive_banks
+                for bank_dict_name in ("q_banks", "k_banks", "v_banks"):
+                    bdict = getattr(ab, bank_dict_name, None)
+                    if bdict is not None:
+                        for bank in bdict.values():
+                            if hasattr(bank, "prepare_q_cache"):
+                                bank.prepare_q_cache()
+
             # Get micro-batch
             if log_timing:
                 data_start = time.perf_counter()
@@ -1584,12 +1676,16 @@ def train_v2(args: argparse.Namespace) -> None:
 
             input_ids = batch["input_ids"].to(device, non_blocking=True)
             labels = batch["labels"].to(device, non_blocking=True)
+            if cur_seq_len < input_ids.size(1):
+                input_ids = input_ids[:, :cur_seq_len]
+                labels = labels[:, :cur_seq_len]
             tokens_in_step += input_ids.numel()
 
             # Forward
             if log_timing:
                 sync_if_cuda(device)
                 fwd_start = time.perf_counter()
+            is_last_micro = (micro_idx == grad_accum_steps - 1)
             with get_autocast_context(amp_dtype, device):
                 outputs = model(input_ids, labels=labels)
                 lm_loss = outputs["loss"]
@@ -1613,23 +1709,27 @@ def train_v2(args: argparse.Namespace) -> None:
                     distill_loss = kl_divergence(student_logits, teacher_logits, temperature=args.distill_temp)
                     total_loss = total_loss + scaffold_alpha * distill_loss
 
+                # Parameter-only regularizers: compute once per optimizer step
+                # (scaled by grad_accum_steps to cancel the / grad_accum_steps below).
                 comp_entropy_loss = None
-                if is_compositional and comp_entropy_weight > 0 and phase >= 2:
-                    comp_entropy_loss = compute_composition_entropy_loss(raw_model)
-                    if comp_entropy_loss is not None:
-                        total_loss = total_loss + comp_entropy_weight * comp_entropy_loss
-
                 band_diversity_loss = None
-                if is_compositional and band_diversity_weight > 0 and phase >= 2:
-                    band_diversity_loss = compute_band_diversity_loss(raw_model)
-                    if band_diversity_loss is not None:
-                        total_loss = total_loss + band_diversity_weight * band_diversity_loss
-
                 hot_tier_bias_loss = None
-                if is_compositional and hot_tier_bias_weight > 0:
-                    hot_tier_bias_loss = compute_hot_tier_bias_loss(raw_model)
-                    if hot_tier_bias_loss is not None:
-                        total_loss = total_loss + hot_tier_bias_weight * hot_tier_bias_loss
+                if is_last_micro and is_compositional:
+                    if comp_entropy_weight > 0 and phase >= 2:
+                        comp_entropy_loss = compute_composition_entropy_loss(raw_model)
+                        if comp_entropy_loss is not None:
+                            # Subtract positive Shannon entropy to encourage diversity (prevent collapse).
+                            total_loss = total_loss - (comp_entropy_weight * grad_accum_steps) * comp_entropy_loss
+
+                    if band_diversity_weight > 0 and phase >= 2:
+                        band_diversity_loss = compute_band_diversity_loss(raw_model)
+                        if band_diversity_loss is not None:
+                            total_loss = total_loss + (band_diversity_weight * grad_accum_steps) * band_diversity_loss
+
+                    if hot_tier_bias_weight > 0:
+                        hot_tier_bias_loss = compute_hot_tier_bias_loss(raw_model)
+                        if hot_tier_bias_loss is not None:
+                            total_loss = total_loss + (hot_tier_bias_weight * grad_accum_steps) * hot_tier_bias_loss
 
                 joint_exit_loss = None
                 if joint_exit_loss_weight > 0:
@@ -1645,26 +1745,32 @@ def train_v2(args: argparse.Namespace) -> None:
                 sync_if_cuda(device)
                 fwd_s += time.perf_counter() - fwd_start
 
-            lm_loss_accum += float(lm_loss.detach().item())
+            # Accumulate detached 0-D tensors on GPU (no per-micro-batch .item() syncs)
+            lm_loss_d = lm_loss.detach().float()
+            lm_loss_accum = lm_loss_d if lm_loss_accum is None else (lm_loss_accum + lm_loss_d)
             if distill_loss is not None:
-                distill_loss_accum += float(distill_loss.detach().item())
+                d_d = distill_loss.detach().float()
+                distill_loss_accum = d_d if distill_loss_accum is None else (distill_loss_accum + d_d)
                 distill_loss_count += 1
             if comp_entropy_loss is not None:
-                comp_entropy_loss_accum += float(comp_entropy_loss.detach().item())
+                c_d = comp_entropy_loss.detach().float()
+                comp_entropy_loss_accum = c_d if comp_entropy_loss_accum is None else (comp_entropy_loss_accum + c_d)
                 comp_entropy_loss_count += 1
             if band_diversity_loss is not None:
-                band_diversity_loss_accum += float(band_diversity_loss.detach().item())
+                b_d = band_diversity_loss.detach().float()
+                band_diversity_loss_accum = b_d if band_diversity_loss_accum is None else (band_diversity_loss_accum + b_d)
                 band_diversity_loss_count += 1
             if hot_tier_bias_loss is not None:
-                hot_tier_bias_loss_accum += float(hot_tier_bias_loss.detach().item())
+                h_d = hot_tier_bias_loss.detach().float()
+                hot_tier_bias_loss_accum = h_d if hot_tier_bias_loss_accum is None else (hot_tier_bias_loss_accum + h_d)
                 hot_tier_bias_loss_count += 1
             if joint_exit_loss is not None:
-                joint_exit_loss_accum += float(joint_exit_loss.detach().item())
+                j_d = joint_exit_loss.detach().float()
+                joint_exit_loss_accum = j_d if joint_exit_loss_accum is None else (joint_exit_loss_accum + j_d)
                 joint_exit_loss_count += 1
             if aux_loss_tensor is not None:
-                aux_raw = float(aux_loss_tensor.detach().item())
-                aux_loss_raw_accum += aux_raw
-                aux_loss_scaled_accum += moe_aux_loss_weight * aux_raw
+                a_d = aux_loss_tensor.detach().float()
+                aux_loss_raw_accum = a_d if aux_loss_raw_accum is None else (aux_loss_raw_accum + a_d)
                 aux_loss_count += 1
 
             # Backward
@@ -1677,6 +1783,21 @@ def train_v2(args: argparse.Namespace) -> None:
             else:
                 total_loss.backward()
 
+            # Invalidate ternary weight cache immediately after micro-batch backward
+            if is_compositional and hasattr(raw_model, 'primitive_banks'):
+                for bank in raw_model.primitive_banks.fc1_banks.values():
+                    bank.invalidate_q_cache()
+                for bank in raw_model.primitive_banks.fc2_banks.values():
+                    bank.invalidate_q_cache()
+            if getattr(raw_model, "attn_primitive_banks", None) is not None:
+                ab = raw_model.attn_primitive_banks
+                for bank_dict_name in ("q_banks", "k_banks", "v_banks"):
+                    bdict = getattr(ab, bank_dict_name, None)
+                    if bdict is not None:
+                        for bank in bdict.values():
+                            if hasattr(bank, "invalidate_q_cache"):
+                                bank.invalidate_q_cache()
+
             if log_timing:
                 sync_if_cuda(device)
                 bwd_s += time.perf_counter() - bwd_start
@@ -1687,7 +1808,6 @@ def train_v2(args: argparse.Namespace) -> None:
         if use_scaler:
             scaler.unscale_(optimizer)
         grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), train_config.grad_clip)
-        grad_norm_value = float(grad_norm.item() if torch.is_tensor(grad_norm) else grad_norm)
         if use_scaler:
             scaler.step(optimizer)
             scaler.update()
@@ -1695,13 +1815,6 @@ def train_v2(args: argparse.Namespace) -> None:
             optimizer.step()
 
         optimizer.zero_grad(set_to_none=True)
-
-        # Invalidate ternary weight cache (weights changed after optimizer step)
-        if is_compositional and hasattr(raw_model, 'primitive_banks'):
-            for bank in raw_model.primitive_banks.fc1_banks.values():
-                bank.invalidate_q_cache()
-            for bank in raw_model.primitive_banks.fc2_banks.values():
-                bank.invalidate_q_cache()
 
         # Phase B.5b: Swap tiered primitive banks
         if args.n_hot is not None and is_compositional:
@@ -1715,32 +1828,33 @@ def train_v2(args: argparse.Namespace) -> None:
             sync_if_cuda(device)
             step_s = time.perf_counter() - step_start
 
-        lm_loss_value = lm_loss_accum / max(1, grad_accum_steps)
-        distill_loss_value = (
-            distill_loss_accum / distill_loss_count if distill_loss_count > 0 else None
-        )
-        comp_entropy_loss_value = (
-            comp_entropy_loss_accum / comp_entropy_loss_count if comp_entropy_loss_count > 0 else None
-        )
-        band_diversity_loss_value = (
-            band_diversity_loss_accum / band_diversity_loss_count if band_diversity_loss_count > 0 else None
-        )
-        hot_tier_bias_loss_value = (
-            hot_tier_bias_loss_accum / hot_tier_bias_loss_count if hot_tier_bias_loss_count > 0 else None
-        )
-        joint_exit_loss_value = (
-            joint_exit_loss_accum / joint_exit_loss_count if joint_exit_loss_count > 0 else None
-        )
-        aux_loss_raw_value = (
-            aux_loss_raw_accum / aux_loss_count if aux_loss_count > 0 else None
-        )
-        aux_loss_scaled_value = (
-            aux_loss_scaled_accum / aux_loss_count if aux_loss_count > 0 else None
-        )
         tokens_since_log += tokens_in_step
 
-        # Logging
+        # Logging (convert accumulated GPU scalars to float only when logging)
         if step % train_config.log_every == 0:
+            lm_loss_value = float(lm_loss_accum.item()) / max(1, grad_accum_steps) if lm_loss_accum is not None else 0.0
+            grad_norm_value = float(grad_norm.item() if torch.is_tensor(grad_norm) else grad_norm)
+            distill_loss_value = (
+                float(distill_loss_accum.item()) / distill_loss_count if distill_loss_count > 0 and distill_loss_accum is not None else None
+            )
+            comp_entropy_loss_value = (
+                float(comp_entropy_loss_accum.item()) / comp_entropy_loss_count if comp_entropy_loss_count > 0 and comp_entropy_loss_accum is not None else None
+            )
+            band_diversity_loss_value = (
+                float(band_diversity_loss_accum.item()) / band_diversity_loss_count if band_diversity_loss_count > 0 and band_diversity_loss_accum is not None else None
+            )
+            hot_tier_bias_loss_value = (
+                float(hot_tier_bias_loss_accum.item()) / hot_tier_bias_loss_count if hot_tier_bias_loss_count > 0 and hot_tier_bias_loss_accum is not None else None
+            )
+            joint_exit_loss_value = (
+                float(joint_exit_loss_accum.item()) / joint_exit_loss_count if joint_exit_loss_count > 0 and joint_exit_loss_accum is not None else None
+            )
+            aux_loss_raw_value = (
+                float(aux_loss_raw_accum.item()) / aux_loss_count if aux_loss_count > 0 and aux_loss_raw_accum is not None else None
+            )
+            aux_loss_scaled_value = (
+                moe_aux_loss_weight * aux_loss_raw_value if aux_loss_raw_value is not None else None
+            )
             now = time.time()
             step_dt = max(1e-6, now - step_time)
             step_time = now
@@ -1845,16 +1959,20 @@ def train_v2(args: argparse.Namespace) -> None:
                 log_dict["vram_allocated_gb"] = torch.cuda.memory_allocated() / 1e9
                 log_dict["vram_reserved_gb"] = torch.cuda.memory_reserved() / 1e9
                 log_dict["vram_peak_gb"] = torch.cuda.max_memory_allocated() / 1e9
-                # Reset peak stats for next interval
-                torch.cuda.reset_peak_memory_stats()
+                # Delay reset until after eval logging when eval runs on this same step.
+                if not (step % train_config.eval_every == 0 or step == train_config.total_steps - 1):
+                    torch.cuda.reset_peak_memory_stats()
 
             log_dict["grad_norm"] = grad_norm_value
 
+            if is_compositional:
+                for layer_name, ent_val in raw_model.get_all_entropy().items():
+                    metrics.add_entropy(step, layer_name, ent_val)
             logger.metric(step, log_dict)
             metrics.add_train_loss(step, lm_loss_value)
 
-        # Eval
-        if step % train_config.eval_every == 0:
+        # Eval (also run on final step so final_metrics.json isn't stale)
+        if step % train_config.eval_every == 0 or step == train_config.total_steps - 1:
             val_loss = 0.0
             n_batches = 0
             model.eval()
@@ -1883,6 +2001,8 @@ def train_v2(args: argparse.Namespace) -> None:
             if device.startswith("cuda"):
                 peak_vram_gb = torch.cuda.max_memory_allocated() / 1e9
                 val_log["peak_vram_gb"] = peak_vram_gb
+                if step % train_config.log_every == 0:
+                    torch.cuda.reset_peak_memory_stats()
                 if peak_vram_gb > 0:
                     val_log["val_loss_per_vram_gb"] = avg_val / peak_vram_gb
             logger.metric(step, val_log)
@@ -2076,6 +2196,21 @@ def main() -> None:
     parser.add_argument("--use-squared-relu", action="store_true",
                         help="Use squared ReLU activation (sparser, pairs with ternary)")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
+    # PILON-native convergence optimizations (Muon, RoPE, QK-Norm, seq-len warmup)
+    parser.add_argument("--optimizer", type=str, default="adamw", choices=["adamw", "muon"],
+                        help="Optimizer: adamw (fused CUDA dense + row-sparse) or muon (PILON-native)")
+    parser.add_argument("--muon-lr", type=float, default=0.02,
+                        help="Learning rate for Muon 2D/3D matrix groups")
+    parser.add_argument("--muon-momentum", type=float, default=0.95,
+                        help="Momentum for Muon optimizer")
+    parser.add_argument("--pos-encoding", type=str, default=None, choices=["learned", "rope"],
+                        help="Positional encoding override: learned or rope")
+    parser.add_argument("--qk-norm", action="store_true",
+                        help="Enable RMSNorm QK-Norm in attention/recurrence")
+    parser.add_argument("--seq-len-warmup-steps", type=int, default=0,
+                        help="Steps to warm up sequence length in discrete buckets (0 = disabled)")
+    parser.add_argument("--seq-len-start", type=int, default=None,
+                        help="Starting sequence length during seq-len warmup")
 
     args = parser.parse_args()
     args.tf32 = not args.no_tf32

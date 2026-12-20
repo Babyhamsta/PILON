@@ -213,9 +213,10 @@ def get_ffn_weights(model, layer_idx: int) -> Dict[str, torch.Tensor]:
         }
     else:
         layer = model.transformer.h[layer_idx]
+        # HF GPT-2 Conv1D weights are already stored as (d_in, d_out).
         return {
-            "fc1": layer.mlp.c_fc.weight.data.clone().T,
-            "fc2": layer.mlp.c_proj.weight.data.clone().T,
+            "fc1": layer.mlp.c_fc.weight.data.clone(),
+            "fc2": layer.mlp.c_proj.weight.data.clone(),
         }
 
 
@@ -842,7 +843,9 @@ class CompositionalStandardMLP(nn.Module):
         layer_idx: int,
         primitive_banks: BandPrimitiveBanks,
         composition_weights: LayerCompositionWeights,
-        top_k: int = 8
+        top_k: int = 8,
+        fc1_bias: Optional[torch.Tensor] = None,
+        fc2_bias: Optional[torch.Tensor] = None,
     ):
         super().__init__()
         
@@ -852,6 +855,14 @@ class CompositionalStandardMLP(nn.Module):
         self.top_k = top_k
         self.runtime_top_k: Optional[int] = None
         self.active_rank: Optional[int] = None
+        if fc1_bias is not None:
+            self.fc1_bias = nn.Parameter(fc1_bias.detach().clone())
+        else:
+            self.register_parameter("fc1_bias", None)
+        if fc2_bias is not None:
+            self.fc2_bias = nn.Parameter(fc2_bias.detach().clone())
+        else:
+            self.register_parameter("fc2_bias", None)
     
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         fc1_bank = self.primitive_banks.get_fc1_bank(self.layer_idx)
@@ -863,8 +874,12 @@ class CompositionalStandardMLP(nn.Module):
         effective_top_k = self.runtime_top_k if self.runtime_top_k is not None else self.top_k
         
         h = fc1_bank.forward(x, fc1_weights, top_k=effective_top_k, active_rank=self.active_rank)
+        if self.fc1_bias is not None:
+            h = h + self.fc1_bias.to(dtype=h.dtype)
         h = F.gelu(h)
         out = fc2_bank.forward(h, fc2_weights, top_k=effective_top_k, active_rank=self.active_rank)
+        if self.fc2_bias is not None:
+            out = out + self.fc2_bias.to(dtype=out.dtype)
         
         return out
     
@@ -931,7 +946,10 @@ def compute_per_layer_svd_upper_bound(
         layer_results = {}
         
         for proj_name, w in weights.items():
-            w = w.T.to(device).float()  # (d_in, d_out)
+            # GPT-2 fc1/fc2 are already (d_in, d_out); Qwen/LLaMA Linear weights are (d_out, d_in).
+            if proj_name not in ("fc1", "fc2"):
+                w = w.T
+            w = w.to(device).float()  # (d_in, d_out)
             U, S, Vh = torch.linalg.svd(w, full_matrices=False)
             # Truncate to rank
             r = min(rank, len(S))
@@ -1540,7 +1558,9 @@ class CompressedModel(nn.Module):
                     layer_idx=layer_idx,
                     primitive_banks=self.primitive_banks,
                     composition_weights=self.composition_weights[layer_idx],
-                    top_k=self.compression_config.top_k
+                    top_k=self.compression_config.top_k,
+                    fc1_bias=getattr(layer.mlp.c_fc, "bias", None),
+                    fc2_bias=getattr(layer.mlp.c_proj, "bias", None),
                 )
 
     def get_dense_mlps(self) -> List[nn.Module]:
@@ -2088,6 +2108,7 @@ def finetune_compressed_model_ffn_distill(
         else:
             step_layers = torch.randperm(n_layers)[:layers_per_step].tolist()
 
+        n_valid_layers = 0
         for i in step_layers:
             layer = layers[i]
             if cache[i].numel() == 0:
@@ -2116,11 +2137,12 @@ def finetune_compressed_model_ffn_distill(
 
             total_loss = total_loss + mse
             total_cos = total_cos + cos
+            n_valid_layers += 1
 
-        if len(step_layers) == 0:
-            raise ValueError("No layers found for distillation.")
+        if n_valid_layers == 0:
+            raise ValueError("No layers with non-empty activation cache found for distillation.")
 
-        loss = total_loss / len(step_layers)
+        loss = total_loss / n_valid_layers
         loss.backward()
 
         torch.nn.utils.clip_grad_norm_(
@@ -2129,11 +2151,11 @@ def finetune_compressed_model_ffn_distill(
         optimizer.step()
 
         step_time = time.time() - step_start
-        if step_time > 5.0:
-            raise RuntimeError(f"FFN distill step time too slow: {step_time:.2f}s")
+        if step_time > 5.0 and logger:
+            logger.warning(f"Slow FFN distill step {step}: {step_time:.2f}s")
 
         history["ffn_mse_loss"].append(loss.item())
-        history["cos_sim"].append((total_cos / len(step_layers)).item())
+        history["cos_sim"].append((total_cos / n_valid_layers).item())
         history["step"].append(step)
 
         if logger and (step == 1 or step % 100 == 0):
@@ -2226,10 +2248,11 @@ def finetune_compressed_model_lm_loss(
     
     # Precision
     amp_dtype = None
-    if config.precision == "bf16" and torch.cuda.is_available():
-        amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
-    elif config.precision == "fp16" and torch.cuda.is_available():
-        amp_dtype = torch.float16
+    if torch.cuda.is_available():
+        if config.precision == "bf16":
+            amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        elif config.precision == "fp16":
+            amp_dtype = torch.float16
     
     autocast_ctx = autocast(device_type="cuda", dtype=amp_dtype) if amp_dtype else nullcontext()
     
@@ -2379,19 +2402,26 @@ def evaluate_wikitext2_ppl(
     
     nlls = []
     n_tokens = 0
+    prev_end = 0
     
     model.eval()
-    with torch.no_grad():
+    eval_amp = None
+    if torch.cuda.is_available() and next(model.parameters()).is_cuda:
+        eval_amp = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    eval_ctx = autocast(device_type="cuda", dtype=eval_amp) if eval_amp is not None else nullcontext()
+    with torch.no_grad(), eval_ctx:
         for begin in range(0, seq_len - 1, stride):
             end = min(begin + max_seq_len, seq_len)
             input_chunk = input_ids[:, begin:end]
             target_chunk = input_chunk.clone()
             
-            # Only compute loss on the new tokens (not the context overlap)
-            if begin > 0:
-                overlap = end - begin - stride
+            # Only compute loss on tokens not yet scored in prior windows
+            target_len = end - prev_end
+            if begin > 0 and target_len < (end - begin):
+                overlap = (end - begin) - target_len
                 if overlap > 0:
                     target_chunk[:, :overlap] = -100
+            prev_end = end
             
             outputs = model(input_ids=input_chunk, labels=target_chunk)
             
@@ -2403,8 +2433,8 @@ def evaluate_wikitext2_ppl(
             else:
                 continue
             
-            # Count non-masked tokens
-            n_valid = (target_chunk != -100).sum().item()
+            # Count non-masked shifted targets (causal LM predicts target_chunk[:, 1:])
+            n_valid = (target_chunk[:, 1:] != -100).sum().item()
             if n_valid > 0:
                 nlls.append(loss.item() * n_valid)
                 n_tokens += n_valid
@@ -2438,13 +2468,16 @@ def evaluate_compression(
     
     eval_dataset = load_text_dataset(
         config.finetune_dataset, tokenizer, max_seq_len=config.finetune_max_seq_len,
-        max_tokens=50000, streaming=True
+        max_tokens=50000, split="validation", streaming=True
     )
     eval_loader = create_dataloader(eval_dataset, batch_size=config.finetune_batch_size, shuffle=False, num_workers=0)
     
     amp_dtype = None
-    if config.precision == "bf16" and torch.cuda.is_available():
-        amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    if torch.cuda.is_available():
+        if config.precision == "bf16":
+            amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        elif config.precision == "fp16":
+            amp_dtype = torch.float16
     
     autocast_ctx = autocast(device_type="cuda", dtype=amp_dtype) if amp_dtype else nullcontext()
     
@@ -2584,7 +2617,7 @@ def main():
         return
     
     Path(args.output).mkdir(parents=True, exist_ok=True)
-    logger = Logger(Path(args.output) / "compress.log")
+    logger = Logger(Path(args.output))
     
     logger.info("=" * 60)
     logger.info("PILON-R Model Compression v3")
@@ -2607,6 +2640,27 @@ def main():
         compressed_model, config, result = load_compressed_model(
             Path(args.load), args.device, logger
         )
+        # Apply explicitly passed CLI overrides on top of loaded config
+        import sys as _sys
+        argv = _sys.argv[1:]
+        def _flag_passed(flag: str) -> bool:
+            return any(tok == flag or tok.startswith(flag + "=") for tok in argv)
+
+        overrides = []
+        for flag, attr, val in [
+            ("--finetune-steps", "finetune_steps", args.finetune_steps),
+            ("--finetune-lr", "finetune_lr", args.finetune_lr),
+            ("--finetune-dataset", "finetune_dataset", args.finetune_dataset),
+            ("--finetune-mode", "finetune_mode", args.finetune_mode),
+            ("--device", "device", args.device),
+            ("--precision", "precision", args.precision),
+            ("--output", "output_dir", args.output),
+        ]:
+            if _flag_passed(flag):
+                setattr(config, attr, val)
+                overrides.append(f"{attr}={val}")
+        if overrides:
+            logger.info(f"Applied CLI overrides to loaded config: {', '.join(overrides)}")
     else:
         if not args.model:
             parser.error("Model name required unless using --load")
@@ -2690,7 +2744,7 @@ def main():
                 logger.info(f"  PPL Ratio: {eval_results['wikitext2_ppl_ratio']:.3f} "
                            f"({eval_results['wikitext2_ppl_increase_pct']:+.1f}%)")
     
-    if not args.load:
+    if not args.load or (args.finetune and not args.eval_only):
         save_compressed_model(compressed_model, result, config, Path(args.output), logger)
     
     logger.info("\n" + "=" * 60)

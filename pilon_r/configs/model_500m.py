@@ -249,10 +249,16 @@ def estimate_500m_params() -> dict:
     token_embed = vocab_size * d_model
     pos_embed = max_seq_len * d_model
 
-    # Attention per layer: Q, K, V projections + output projection
-    qkv_proj = 3 * d_model * d_model
-    out_proj = d_model * d_model
-    attention_per_layer = qkv_proj + out_proj
+    # Attention per layer: check actual default attention_type from ModelConfig
+    attn_type = SHARED_500M_CONFIG.get("attention_type", ModelConfig.attention_type)
+    if attn_type == "gated_recurrence":
+        # q, k, v, out, gate_proj, output_gate (6 * d^2) + decay_proj (n_heads * d + n_heads)
+        n_heads = SHARED_500M_CONFIG["n_heads"]
+        attention_per_layer = 6 * d_model * d_model + n_heads * (d_model + 1) + d_model
+    else:
+        qkv_proj = 3 * d_model * d_model
+        out_proj = d_model * d_model
+        attention_per_layer = qkv_proj + out_proj
 
     # Layer norms (2 per layer for pre-norm)
     norm_per_layer = 2 * d_model

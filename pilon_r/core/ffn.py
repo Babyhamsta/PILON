@@ -224,13 +224,19 @@ class CompositionalFFN(nn.Module):
             self._fc2_selected_cache = None
             return
 
-        # Build selected primitive-factor cache every step (enables reuse across
-        # gradient accumulation micro-batches and checkpoint recomputation).
+        # Build selected primitive-factor cache every step ONLY in eval mode or
+        # when primitive bank weights are frozen. Caching detached factors while
+        # training unfrozen banks silently zeroes all primitive gradients.
+        # Also skip selected caching for TieredPrimitiveBank (swaps invalidate indices).
         active_prims = self.active_primitives or self.n_primitives
         active_prims = min(active_prims, self.n_primitives)
         active_rank = self.active_rank
         fc1_bank = self.primitive_banks.get_fc1_bank(self.layer_idx)
         fc2_bank = self.primitive_banks.get_fc2_bank(self.layer_idx)
+        fc1_trainable = self.training and any(p.requires_grad for p in fc1_bank.parameters())
+        fc2_trainable = self.training and any(p.requires_grad for p in fc2_bank.parameters())
+        fc1_tiered = hasattr(fc1_bank, "hot_indices")
+        fc2_tiered = hasattr(fc2_bank, "hot_indices")
 
         k_fc1 = self.runtime_top_k_fc1
         if k_fc1 is None:
@@ -238,7 +244,7 @@ class CompositionalFFN(nn.Module):
         if k_fc1 is None:
             k_fc1 = self.top_k_fc1
         k_fc1 = int(min(k_fc1, active_prims))
-        if k_fc1 < active_prims and hasattr(fc1_bank, "select_topk_primitives"):
+        if (not fc1_trainable) and (not fc1_tiered) and k_fc1 < active_prims and hasattr(fc1_bank, "select_topk_primitives"):
             fc1_scores = self.composition_weights.get_fc1_logits()
             fc1_indices = self._get_cached_indices(
                 fc1_scores, k_fc1, self._fc1_topk_cache, active_prims
@@ -269,7 +275,7 @@ class CompositionalFFN(nn.Module):
         if k_fc2 is None:
             k_fc2 = self.top_k_fc2
         k_fc2 = int(min(k_fc2, active_prims))
-        if k_fc2 < active_prims and hasattr(fc2_bank, "select_topk_primitives"):
+        if (not fc2_trainable) and (not fc2_tiered) and k_fc2 < active_prims and hasattr(fc2_bank, "select_topk_primitives"):
             fc2_scores = self.composition_weights.get_fc2_logits()
             fc2_indices = self._get_cached_indices(
                 fc2_scores, k_fc2, self._fc2_topk_cache, active_prims
@@ -406,7 +412,8 @@ class CompositionalFFN(nn.Module):
             and effective_top_k_fc1 is not None
             and effective_top_k_fc1 < effective_n_primitives
         ):
-            fc1_preselected = self._get_cached_selected(
+            fc1_trainable = self.training and any(p.requires_grad for p in fc1_bank.parameters())
+            fc1_preselected = None if fc1_trainable else self._get_cached_selected(
                 self._fc1_selected_cache,
                 effective_top_k_fc1,
                 effective_n_primitives,
@@ -430,6 +437,20 @@ class CompositionalFFN(nn.Module):
                 top_indices=fc1_indices,
                 active_primitives=active_primitives,
                 preselected=fc1_preselected,
+            )
+        elif (
+            self.use_fused_topk
+            and self.forward_fast_mode != "off"
+            and hasattr(fc1_bank, "forward_topk_fused")
+            and (effective_top_k_fc1 is None or effective_top_k_fc1 >= effective_n_primitives)
+        ):
+            # Dense Phase 1: route through fused low-rank GEMMs to avoid (B, T, P, d_ff) blowup.
+            h = fc1_bank.forward_topk_fused(
+                x,
+                fc1_weights,
+                top_k=effective_n_primitives,
+                active_rank=active_rank,
+                active_primitives=active_primitives,
             )
         elif _use_fast_path(effective_top_k_fc1, effective_n_primitives, force_uniform_fc1):
             h = fc1_bank.forward_fast(
@@ -463,7 +484,8 @@ class CompositionalFFN(nn.Module):
             and effective_top_k_fc2 is not None
             and effective_top_k_fc2 < effective_n_primitives
         ):
-            fc2_preselected = self._get_cached_selected(
+            fc2_trainable = self.training and any(p.requires_grad for p in fc2_bank.parameters())
+            fc2_preselected = None if fc2_trainable else self._get_cached_selected(
                 self._fc2_selected_cache,
                 effective_top_k_fc2,
                 effective_n_primitives,
@@ -487,6 +509,20 @@ class CompositionalFFN(nn.Module):
                 top_indices=fc2_indices,
                 active_primitives=active_primitives,
                 preselected=fc2_preselected,
+            )
+        elif (
+            self.use_fused_topk
+            and self.forward_fast_mode != "off"
+            and hasattr(fc2_bank, "forward_topk_fused")
+            and (effective_top_k_fc2 is None or effective_top_k_fc2 >= effective_n_primitives)
+        ):
+            # Dense Phase 1: route through fused low-rank GEMMs to avoid (B, T, P, d_model) blowup.
+            out = fc2_bank.forward_topk_fused(
+                h,
+                fc2_weights,
+                top_k=effective_n_primitives,
+                active_rank=active_rank,
+                active_primitives=active_primitives,
             )
         elif _use_fast_path(effective_top_k_fc2, effective_n_primitives, force_uniform_fc2):
             out = fc2_bank.forward_fast(
@@ -712,6 +748,13 @@ class MoECompositionalFFN(nn.Module):
         self._fc1_dense_fused_cache: Optional[Dict[str, Any]] = None
         self._fc2_dense_fused_cache: Optional[Dict[str, Any]] = None
 
+    def train(self, mode: bool = True):
+        """Clear inference-only fused map caches when switching modes."""
+        if mode or mode != self.training:
+            self._fc1_dense_fused_cache = None
+            self._fc2_dense_fused_cache = None
+        return super().train(mode)
+
     def update_topk_cache(self) -> None:
         """
         Cache per-expert primitive top-k indices for a short step window.
@@ -824,7 +867,8 @@ class MoECompositionalFFN(nn.Module):
             if expert_weights is None:
                 raise ValueError("expert_weights must be provided when expert_top_weights is None")
             top_weights = expert_weights.gather(1, expert_indices)
-        top_weights = top_weights / (top_weights.sum(dim=-1, keepdim=True) + 1e-8)
+        tw_f = top_weights.float()
+        top_weights = tw_f / (tw_f.sum(dim=-1, keepdim=True).detach() + 1e-8)
         sqrt_w = torch.sqrt(top_weights + 1e-8).to(dtype=A_sel.dtype)
         A_sel = A_sel * sqrt_w[:, :, None, None]
         B_sel = B_sel * sqrt_w[:, :, None, None]
@@ -838,6 +882,7 @@ class MoECompositionalFFN(nn.Module):
             A_cat=A_cat,
             B_cat=B_cat,
             top_k=top_k,
+            sqrt_w=sqrt_w,
         )
 
     def _prepare_tiered_expert_topk(
@@ -910,6 +955,7 @@ class MoECompositionalFFN(nn.Module):
         A_cat: torch.Tensor,
         B_cat: torch.Tensor,
         top_k: int,
+        sqrt_w: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Apply pre-fused low-rank maps for a set of experts."""
         n_experts, n_tokens, _ = x.shape
@@ -924,7 +970,11 @@ class MoECompositionalFFN(nn.Module):
             scale = scale.to(dtype=U.dtype)
             bias = bias.to(dtype=U.dtype)
         U.mul_(scale)
-        U.add_(bias)
+        if sqrt_w is not None:
+            # Scale bias by sqrt_w so bmm(U, B_cat) weights bias by w_i (matching reference).
+            U.add_(bias.view(1, 1, 1, rank) * sqrt_w.to(dtype=U.dtype).view(n_experts, 1, top_k, 1))
+        else:
+            U.add_(bias)
         U = U.view(n_experts, n_tokens, top_k * rank)
         return torch.bmm(U, B_cat)  # (E, T, d_out)
 
@@ -940,12 +990,14 @@ class MoECompositionalFFN(nn.Module):
         expert_top_weights: torch.Tensor,
         top_k: int,
         cache_attr: str,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Build (or reuse) fused expert maps for dense expert execution.
 
         Cache is inference-only to avoid stale training graphs.
         """
+        if self.training:
+            setattr(self, cache_attr, None)
         cache = getattr(self, cache_attr)
         can_cache = not self.training
         bucket = self._fused_cache_bucket()
@@ -960,8 +1012,9 @@ class MoECompositionalFFN(nn.Module):
                 and cache.get("dtype") == str(dtype)
                 and cache.get("A_cat") is not None
                 and cache.get("B_cat") is not None
+                and cache.get("sqrt_w") is not None
             ):
-                return cache["A_cat"], cache["B_cat"]
+                return cache["A_cat"], cache["B_cat"], cache["sqrt_w"]
 
         n_experts = expert_indices.size(0)
         rank = bank.rank
@@ -979,7 +1032,8 @@ class MoECompositionalFFN(nn.Module):
             A_sel = A_flat_q.view_as(A_sel)
             B_sel = B_flat_q.view_as(B_sel)
 
-        top_weights = expert_top_weights / (expert_top_weights.sum(dim=-1, keepdim=True) + 1e-8)
+        tw_f = expert_top_weights.float()
+        top_weights = tw_f / (tw_f.sum(dim=-1, keepdim=True).detach() + 1e-8)
         sqrt_w = torch.sqrt(top_weights + 1e-8).to(dtype=A_sel.dtype)
         A_sel = A_sel * sqrt_w[:, :, None, None]
         B_sel = B_sel * sqrt_w[:, :, None, None]
@@ -995,10 +1049,11 @@ class MoECompositionalFFN(nn.Module):
                 "dtype": str(dtype),
                 "A_cat": A_cat,
                 "B_cat": B_cat,
+                "sqrt_w": sqrt_w,
             }
             setattr(self, cache_attr, new_cache)
 
-        return A_cat, B_cat
+        return A_cat, B_cat, sqrt_w
 
     def forward(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
         """
@@ -1072,8 +1127,8 @@ class MoECompositionalFFN(nn.Module):
             )
             fc1_top_weights = fc1_expert_weights.gather(1, fc1_idx)
             fc2_top_weights = fc2_expert_weights.gather(1, fc2_idx)
-            fc1_top_weights = fc1_top_weights / (fc1_top_weights.sum(dim=-1, keepdim=True) + 1e-8)
-            fc2_top_weights = fc2_top_weights / (fc2_top_weights.sum(dim=-1, keepdim=True) + 1e-8)
+            fc1_top_weights = fc1_top_weights / (fc1_top_weights.sum(dim=-1, keepdim=True).detach() + 1e-8)
+            fc2_top_weights = fc2_top_weights / (fc2_top_weights.sum(dim=-1, keepdim=True).detach() + 1e-8)
         else:
             all_idx = torch.arange(self.n_primitives, device=x.device)
             fc1_idx = all_idx.unsqueeze(0).expand(self.n_experts, -1)
@@ -1171,6 +1226,7 @@ class MoECompositionalFFN(nn.Module):
                     expert_top_weights=active_fc1_w,
                 )
                 fc1_e = self.activation(fc1_e)
+                fc1_e = self.dropout(fc1_e)
                 fc2_e = self._bank_forward_experts_fused(
                     fc1_e,
                     fc2_bank,
@@ -1200,6 +1256,7 @@ class MoECompositionalFFN(nn.Module):
                     top_indices=fc1_idx[expert_idx],
                 )
                 h_expert = self.activation(h_expert)
+                h_expert = self.dropout(h_expert)
                 out_expert = fc2_bank.forward_topk_fused(
                     h_expert,
                     fc2_expert_weights[expert_idx],
@@ -1224,7 +1281,7 @@ class MoECompositionalFFN(nn.Module):
                 x_expert_q, _, _ = activation_quantize(x_expert, fc1_bank.activation_bits)
                 x_expert = x_expert_q
 
-            fc1_A_cat, fc1_B_cat = self._get_dense_fused_maps(
+            fc1_A_cat, fc1_B_cat, fc1_sqrt_w = self._get_dense_fused_maps(
                 fc1_bank,
                 fc1_idx,
                 fc1_top_weights,
@@ -1237,8 +1294,10 @@ class MoECompositionalFFN(nn.Module):
                 A_cat=fc1_A_cat,
                 B_cat=fc1_B_cat,
                 top_k=primitive_top_k,
+                sqrt_w=fc1_sqrt_w,
             )
             h_all = self.activation(h_all)
+            h_all = self.dropout(h_all)
 
             if getattr(fc2_bank, "ternary", False):
                 from .primitives import activation_quantize
@@ -1246,7 +1305,7 @@ class MoECompositionalFFN(nn.Module):
                 h_all_q, _, _ = activation_quantize(h_all, fc2_bank.activation_bits)
                 h_all = h_all_q
 
-            fc2_A_cat, fc2_B_cat = self._get_dense_fused_maps(
+            fc2_A_cat, fc2_B_cat, fc2_sqrt_w = self._get_dense_fused_maps(
                 fc2_bank,
                 fc2_idx,
                 fc2_top_weights,
@@ -1259,6 +1318,7 @@ class MoECompositionalFFN(nn.Module):
                 A_cat=fc2_A_cat,
                 B_cat=fc2_B_cat,
                 top_k=primitive_top_k,
+                sqrt_w=fc2_sqrt_w,
             )  # (E, T, d_model)
 
             router_dense = router_flat.transpose(0, 1).unsqueeze(-1).to(dtype=expert_outs.dtype)
@@ -1268,7 +1328,6 @@ class MoECompositionalFFN(nn.Module):
 
         if self.subln is not None:
             output = self.subln(output)
-        output = self.dropout(output)
 
         # Compute auxiliary loss
         aux_loss = torch.tensor(0.0, device=x.device, dtype=x.dtype)

@@ -12,6 +12,63 @@ from typing import Optional, Dict, List, Iterator, Tuple
 import os
 
 
+class MemmapTokenDataset(Dataset):
+    """
+    Zero-copy memory-mapped binary token dataset (pre-tokenized uint16/uint32).
+
+    Startup takes <0.1s with no CPU tokenization or streaming worker overhead.
+    """
+
+    def __init__(
+        self,
+        bin_path: str,
+        max_seq_len: int = 512,
+        dtype: str = "uint16",
+        max_tokens: Optional[int] = None,
+    ):
+        import numpy as np
+
+        self.bin_path = bin_path
+        self.max_seq_len = int(max_seq_len)
+        self.np_dtype = np.dtype(dtype)
+        self._arr = np.memmap(bin_path, dtype=self.np_dtype, mode="r")
+        total_tokens = len(self._arr)
+        if max_tokens is not None and max_tokens > 0:
+            total_tokens = min(total_tokens, int(max_tokens))
+        self.total_tokens = total_tokens
+        self.n_chunks = max(0, (self.total_tokens - 1) // self.max_seq_len) if self.max_seq_len > 0 else 0
+
+    def __getstate__(self):
+        # Allow pickling cleanly across DataLoader worker processes
+        state = self.__dict__.copy()
+        state["_arr"] = None
+        return state
+
+    def __setstate__(self, state):
+        import numpy as np
+
+        self.__dict__.update(state)
+        self._arr = np.memmap(self.bin_path, dtype=self.np_dtype, mode="r")
+
+    def __len__(self) -> int:
+        return self.n_chunks
+
+    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
+        import numpy as np
+
+        if self._arr is None:
+            self._arr = np.memmap(self.bin_path, dtype=self.np_dtype, mode="r")
+        start = idx * self.max_seq_len
+        end = start + self.max_seq_len
+        chunk = np.array(self._arr[start:end], dtype=np.int64, copy=True)
+        tokens = torch.from_numpy(chunk)
+        return {
+            "input_ids": tokens,
+            "labels": tokens.clone(),
+            "attention_mask": torch.ones_like(tokens),
+        }
+
+
 class TextDataset(Dataset):
     """
     Simple text dataset that returns tokenized sequences.
@@ -41,17 +98,24 @@ class TextDataset(Dataset):
         self.tokenizer = tokenizer
         self.max_seq_len = max_seq_len
 
-        # Tokenize all texts and chunk into sequences
+        # Tokenize and pack all documents with EOS separator so short docs aren't dropped
         self.sequences = []
+        eos_id = getattr(tokenizer, "eos_token_id", None)
+        buffer: List[int] = []
 
         for text in texts:
             tokens = tokenizer.encode(text, add_special_tokens=False)
+            if not tokens:
+                continue
+            buffer.extend(tokens)
+            if eos_id is not None and tokens[-1] != eos_id:
+                buffer.append(eos_id)
 
-            # Chunk with stride
-            for i in range(0, len(tokens) - max_seq_len + 1, stride):
-                chunk = tokens[i:i + max_seq_len]
-                if len(chunk) == max_seq_len:
-                    self.sequences.append(torch.tensor(chunk, dtype=torch.long))
+        step = max(1, stride)
+        for i in range(0, len(buffer) - max_seq_len + 1, step):
+            chunk = buffer[i:i + max_seq_len]
+            if len(chunk) == max_seq_len:
+                self.sequences.append(torch.tensor(chunk, dtype=torch.long))
 
     def __len__(self) -> int:
         return len(self.sequences)
@@ -168,15 +232,29 @@ class StreamingTextDataset(IterableDataset):
             except ValueError as exc:
                 # Fallback only if we haven't already explicitly handled the split
                 if self.split != "train" and "Bad split" in str(exc):
+                    if self.skip_examples == 0:
+                        raise ValueError(
+                            f"Dataset '{self.dataset_name}' has no '{self.split}' split and "
+                            f"skip_examples=0. Refusing to fall back to 'train' to avoid silent "
+                            f"train/val data leakage. Pass a non-zero skip_examples offset."
+                        ) from exc
                     print(
                         f"WARNING: split '{self.split}' not available for {self.dataset_name}. "
-                        "Falling back to 'train'."
+                        f"Falling back to 'train' starting at skip_examples={self.skip_examples}."
                     )
-                    dataset = load_dataset(
-                        self.dataset_name,
-                        split="train",
-                        streaming=True
-                    )
+                    if self.dataset_config:
+                        dataset = load_dataset(
+                            self.dataset_name,
+                            self.dataset_config,
+                            split="train",
+                            streaming=True
+                        )
+                    else:
+                        dataset = load_dataset(
+                            self.dataset_name,
+                            split="train",
+                            streaming=True
+                        )
                 else:
                     raise
 
@@ -193,8 +271,13 @@ class StreamingTextDataset(IterableDataset):
                     dataset = dataset.shard(num_shards=num_workers, index=worker_id)
                     dataset_sharded = True
                 except TypeError:
-                    dataset = dataset.shard(num_workers, worker_id)
-                    dataset_sharded = True
+                    try:
+                        dataset = dataset.shard(num_workers, worker_id)
+                        dataset_sharded = True
+                    except (TypeError, ValueError):
+                        dataset_sharded = False
+                except ValueError:
+                    dataset_sharded = False
         else:
             dataset = self.dataset_iterable
 
@@ -209,8 +292,12 @@ class StreamingTextDataset(IterableDataset):
             if not texts:
                 return
             token_batches = self._encode_batch(texts)
+            eos_id = getattr(self.tokenizer, "eos_token_id", None)
             for tokens in token_batches:
                 buffer.extend(tokens)
+                # Insert EOS separator between concatenated documents to prevent cross-doc bleed.
+                if eos_id is not None and (not tokens or tokens[-1] != eos_id):
+                    buffer.append(eos_id)
                 while len(buffer) >= self.max_seq_len:
                     # Enforce worker token budget before emitting a chunk.
                     if worker_max_tokens is not None and (total_tokens + self.max_seq_len) > worker_max_tokens:
@@ -430,6 +517,30 @@ def load_text_dataset(
     Returns:
         Dataset yielding tokenized sequences
     """
+    # Pre-tokenized binary memmap directory (fastest path, <0.1s startup)
+    if os.path.isdir(dataset_name):
+        meta_path = os.path.join(dataset_name, "meta.json")
+        train_bin = os.path.join(dataset_name, "train.bin")
+        val_bin = os.path.join(dataset_name, "val.bin")
+        if os.path.exists(meta_path) and os.path.exists(train_bin):
+            import json
+            with open(meta_path, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            is_val = split in ("validation", "val", "test")
+            bin_path = val_bin if (is_val and os.path.exists(val_bin)) else train_bin
+            dtype = meta.get("dtype", "uint16")
+            ds = MemmapTokenDataset(
+                bin_path=bin_path,
+                max_seq_len=max_seq_len,
+                dtype=dtype,
+                max_tokens=max_tokens,
+            )
+            print(
+                f"Loaded memmap dataset from {bin_path} "
+                f"(split={split}, tokens={ds.total_tokens:,}, chunks={len(ds):,}, dtype={dtype})"
+            )
+            return ds
+
     # Local dataset saved with save_to_disk
     if os.path.isdir(dataset_name):
         info_path = os.path.join(dataset_name, "dataset_info.json")
@@ -437,8 +548,24 @@ def load_text_dataset(
         if os.path.exists(info_path) or os.path.exists(dict_path):
             from datasets import load_from_disk
             dataset = load_from_disk(dataset_name)
-            if hasattr(dataset, "keys") and split in dataset:
-                dataset = dataset[split]
+            if hasattr(dataset, "keys"):
+                if split in dataset:
+                    dataset = dataset[split]
+                elif split == "validation" and "train" in dataset and len(dataset["train"]) > 10_000:
+                    # Carve out a deterministic non-overlapping validation prefix from train
+                    dataset = dataset["train"].select(range(10_000))
+                else:
+                    raise ValueError(
+                        f"Local DatasetDict '{dataset_name}' does not contain split '{split}' "
+                        f"(available: {list(dataset.keys())})."
+                    )
+            else:
+                # Single-split Dataset: carve out first 10,000 examples for validation and skip them for train
+                val_count = min(10_000, max(1, len(dataset) // 20))
+                if split == "validation":
+                    dataset = dataset.select(range(val_count))
+                elif len(dataset) > val_count:
+                    dataset = dataset.select(range(val_count, len(dataset)))
             try:
                 length = len(dataset)
                 print(f"Loaded local dataset from {dataset_name} (split={split}, examples={length})")
@@ -582,8 +709,12 @@ def load_fineweb_edu(
         if split == "validation":
             dataset = dataset.select(range(min(len(dataset), VAL_EXAMPLES)))
         else:
-            if len(dataset) > VAL_EXAMPLES:
-                dataset = dataset.select(range(VAL_EXAMPLES, len(dataset)))
+            if len(dataset) <= VAL_EXAMPLES:
+                raise ValueError(
+                    f"fineweb-edu dataset has only {len(dataset)} examples (<= VAL_EXAMPLES={VAL_EXAMPLES}); "
+                    "cannot create a non-overlapping train/validation split."
+                )
+            dataset = dataset.select(range(VAL_EXAMPLES, len(dataset)))
 
         if max_tokens:
             max_docs = max_tokens // 500

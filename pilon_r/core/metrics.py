@@ -48,7 +48,7 @@ class TrainingMetrics:
 
     def add_val_loss(self, step: int, loss: float):
         self.val_loss.append(MetricPoint(step, loss))
-        self.val_ppl.append(MetricPoint(step, math.exp(loss)))
+        self.val_ppl.append(MetricPoint(step, math.exp(min(loss, 100.0))))
 
     def add_grad_norm(self, step: int, norm: float):
         self.grad_norm.append(MetricPoint(step, norm))
@@ -269,7 +269,7 @@ def compute_load_balance_metric(router_logits: torch.Tensor, top_k: int = 2) -> 
 
     # Compute metrics
     mean_frac = expert_fractions.mean().item()
-    std_frac = expert_fractions.std().item()
+    std_frac = expert_fractions.std(unbiased=False).item()
     cv = std_frac / (mean_frac + 1e-8)
 
     return {

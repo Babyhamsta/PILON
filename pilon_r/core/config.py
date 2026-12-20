@@ -114,7 +114,8 @@ class ModelConfig:
     # Attention
     attention_type: str = "gated_recurrence"  # "standard_mha", "compositional_mha",
                                               # "gated_recurrence", "compositional_recurrence", "hybrid"
-    pos_encoding: str = "learned"
+    pos_encoding: str = "learned"  # "learned" or "rope"
+    use_qk_norm: bool = False
     dropout: float = 0.1
 
     # Compositional attention config (only used when attention_type != "standard_mha")
@@ -137,11 +138,16 @@ class ModelConfig:
     exit_threshold: float = 0.5
 
     def get_baseline_config(self) -> "ModelConfig":
-        """Return a copy with standard FFN for baseline comparison."""
+        """Return a copy with standard FFN (and matching dense attention) for baseline comparison."""
         import copy
 
         baseline = copy.deepcopy(self)
         baseline.ffn_type = "standard"
+        if baseline.attention_type == "compositional_mha":
+            baseline.attention_type = "standard_mha"
+        elif baseline.attention_type == "compositional_recurrence":
+            baseline.attention_type = "gated_recurrence"
+        baseline.enable_early_exit = False
         return baseline
 
 
@@ -171,7 +177,7 @@ class TrainingConfig:
 
     # Dataset
     dataset: str = "Elriggs/openwebtext-100k"
-    tokens: int = 50_000_000  # 50M tokens
+    tokens: int = 327_680_000  # Matches default 10000 steps * 64 eff batch * 512 seq_len
 
     # Optimizer
     optimizer: str = "AdamW"
@@ -213,7 +219,7 @@ class TrainingConfig:
     # === Phase Training (PILON-specific) ===
     phase1_ratio: float = 0.05  # Phase 1 as fraction of total_steps (5%)
     disable_topk_in_phase1: bool = True  # Use all primitives in Phase 1
-    freeze_primitives_in_phase2: bool = True  # Freeze primitive banks in Phase 2
+    freeze_primitives_in_phase2: bool = False  # Keep primitives trainable in Phase 2/3 by default
     phase2_soft_steps: int = 200  # Soft-routing warm-up steps at start of Phase 2
     phase2_imbalance_weight: float = 0.01  # Encourage uneven primitive usage in Phase 2
     phase2_dominance_weight: float = 0.01  # Soft penalty for top-1 dominance in Phase 2

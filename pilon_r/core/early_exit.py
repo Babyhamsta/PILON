@@ -109,11 +109,22 @@ def compute_layer_kl_divergence(
         # Partial forward to get intermediate representation
         batch_size, seq_len = input_ids.shape
         positions = torch.arange(seq_len, device=device).unsqueeze(0)
-        x = model.token_embedding(input_ids) + model.position_embedding(positions)
+        x = model.token_embedding(input_ids)
+        if model.position_embedding is not None:
+            x = x + model.position_embedding(positions)
         x = model.dropout(x)
 
+        attn_mask = None
+        if attention_mask is not None:
+            if attention_mask.dim() == 2:
+                mask_dtype = torch.get_autocast_gpu_dtype() if (x.is_cuda and torch.is_autocast_enabled()) else x.dtype
+                mask_fill = torch.finfo(mask_dtype).min / 2.0
+                attn_mask = (1.0 - attention_mask.to(dtype=x.dtype).unsqueeze(1).unsqueeze(2)) * mask_fill
+            else:
+                attn_mask = attention_mask
+
         for i, layer in enumerate(model.layers):
-            x = layer(x, attention_mask=attention_mask)
+            x = layer(x, attention_mask=attn_mask)
             if i == layer_idx:
                 break
 
@@ -121,9 +132,9 @@ def compute_layer_kl_divergence(
         intermediate_x = model.final_norm(x)
         intermediate_logits = model.lm_head(intermediate_x)
 
-    # KL(intermediate || final) - per-token, averaged
-    log_p = F.log_softmax(intermediate_logits, dim=-1)
-    q = F.softmax(final_logits, dim=-1)
+    # KL(intermediate || final) - per-token, averaged over (B * S)
+    log_p = F.log_softmax(intermediate_logits, dim=-1).reshape(-1, intermediate_logits.size(-1))
+    q = F.softmax(final_logits, dim=-1).reshape(-1, final_logits.size(-1))
     kl = F.kl_div(log_p, q, reduction="batchmean")
     return kl
 
@@ -190,7 +201,10 @@ def train_exit_gates(
         total_loss = 0.0
         n_batches = 0
         epoch_start = time.time()
-        model.train()  # gates need training mode
+        model.eval()  # keep frozen backbone dropout deterministic
+        for layer in model.layers:
+            if hasattr(layer, "exit_gate") and layer.exit_gate is not None:
+                layer.exit_gate.train()
         _log(f"Gate epoch {epoch+1}/{epochs}: waiting for first batch...")
 
         for batch in dataloader:
@@ -216,17 +230,28 @@ def train_exit_gates(
             positions = torch.arange(seq_len, device=device).unsqueeze(0)
 
             with torch.no_grad():
-                x = model.token_embedding(input_ids) + model.position_embedding(positions)
+                x = model.token_embedding(input_ids)
+                if model.position_embedding is not None:
+                    x = x + model.position_embedding(positions)
                 x = model.dropout(x)
 
             batch_loss = torch.tensor(0.0, device=device)
             n_gates = 0
 
+            attn_mask = None
+            if attention_mask is not None:
+                if attention_mask.dim() == 2:
+                    mask_dtype = torch.get_autocast_gpu_dtype() if (x.is_cuda and torch.is_autocast_enabled()) else x.dtype
+                    mask_fill = torch.finfo(mask_dtype).min / 2.0
+                    attn_mask = (1.0 - attention_mask.to(dtype=x.dtype).unsqueeze(1).unsqueeze(2)) * mask_fill
+                else:
+                    attn_mask = attention_mask
+
             for i, layer in enumerate(model.layers):
                 with torch.no_grad():
-                    # Run attention (pass attention_mask for padding support)
+                    # Run attention (pass additive attn_mask for padding support)
                     h = layer.norm1(x)
-                    h = layer.attention(h, attention_mask=attention_mask)
+                    h = layer.attention(h, attention_mask=attn_mask)
                     x_post_attn = x + layer.dropout(h)
 
                 if hasattr(layer, "exit_gate") and layer.exit_gate is not None:

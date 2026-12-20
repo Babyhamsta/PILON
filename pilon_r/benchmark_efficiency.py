@@ -149,29 +149,40 @@ def estimate_flops_per_token(config: ModelConfig) -> Tuple[float, str]:
     n_heads = config.n_heads
     d_head = config.d_head
 
-    # Attention FLOPS per layer (Q, K, V projections + attention + output)
-    attn_flops = 4 * d_model * n_heads * d_head  # QKV + output projections
+    hidden_dim = n_heads * d_head
+    attn_type = getattr(config, "attention_type", "standard_mha")
+    if attn_type in ("gated_recurrence", "compositional_recurrence"):
+        # q, k, v, out, gate_proj, output_gate (6) + decay_proj
+        attn_flops = 6 * d_model * hidden_dim + n_heads * d_model
+    else:
+        # Q, K, V projections + output projection
+        attn_flops = 4 * d_model * hidden_dim
 
     if config.ffn_type == "standard":
         ffn_flops = 2 * d_model * d_ff  # fc1 + fc2
-        total_flops = n_layers * (attn_flops + ffn_flops)
-        total_flops *= 6  # Standard 6x multiplier for forward + backward
-        return total_flops, f"Dense: 6 * {n_layers} * (attn + ffn)"
+        total_flops = n_layers * (attn_flops + ffn_flops) * 6
+        return total_flops, f"Dense ({attn_type}): 6 * {n_layers} * (attn + ffn)"
     else:
         pc = config.primitive_config
         n_prims = pc.n_primitives
-        top_k = pc.top_k
+        k1 = pc.top_k_fc1 if pc.top_k_fc1 is not None else pc.top_k
+        k2 = pc.top_k_fc2 if pc.top_k_fc2 is not None else pc.top_k
         rank = pc.rank
 
-        # PILON FFN: sparse computation over top_k primitives
-        # Each primitive: d_model*rank + rank*d_ff (fc1) or d_ff*rank + rank*d_model (fc2)
+        # PILON FFN: sparse computation over top_k primitives per projection
         fc1_flops_per_prim = d_model * rank + rank * d_ff
         fc2_flops_per_prim = d_ff * rank + rank * d_model
-        ffn_flops = top_k * (fc1_flops_per_prim + fc2_flops_per_prim)
+        ffn_flops = k1 * fc1_flops_per_prim + k2 * fc2_flops_per_prim
 
-        total_flops = n_layers * (attn_flops + ffn_flops)
-        total_flops *= 6
-        return total_flops, f"PILON: 6 * {n_layers} * (attn + {top_k}/{n_prims} * prim)"
+        moe_desc = ""
+        if pc.moe_config is not None:
+            moe_k = pc.moe_config.top_k if pc.moe_config.top_k is not None else pc.moe_config.n_experts
+            router_flops = d_model * pc.moe_config.n_experts
+            ffn_flops = moe_k * ffn_flops + router_flops
+            moe_desc = f" * {moe_k}exp"
+
+        total_flops = n_layers * (attn_flops + ffn_flops) * 6
+        return total_flops, f"PILON ({attn_type}): 6 * {n_layers} * (attn + {k1}/{k2} of {n_prims} prim{moe_desc})"
 
 
 # ============================================================================
@@ -229,7 +240,9 @@ def profile_inference(
             torch.cuda.synchronize()
         ttft_times.append((time.perf_counter() - start) * 1000)
 
-    # Full generation benchmark
+    # Full generation benchmark (reset early-exit counters first)
+    if hasattr(model, "reset_early_exit_metrics"):
+        model.reset_early_exit_metrics()
     latencies = []
     total_tokens = 0
     gen_start = time.perf_counter()

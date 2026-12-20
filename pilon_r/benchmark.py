@@ -60,7 +60,7 @@ def load_model(checkpoint_path: str, device: str = "cuda") -> tuple[PILONTransfo
     Returns:
         Tuple of (model, config)
     """
-    checkpoint = torch.load(checkpoint_path, map_location="cpu")
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
 
     # Get config from checkpoint
     if "config" in checkpoint:
@@ -153,7 +153,9 @@ def benchmark_inference(
     for _ in range(num_warmup):
         _ = generate_tokens(model, input_tensor, max_new_tokens=max_new_tokens)
 
-    # Synchronize before timing
+    # Synchronize before timing and reset early-exit counters
+    if hasattr(model, "reset_early_exit_metrics"):
+        model.reset_early_exit_metrics()
     if device.startswith("cuda"):
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
@@ -298,6 +300,11 @@ def compare_models(
     model_b_path: str,
     device: str = "cuda",
     tokenizer_path: Optional[str] = None,
+    num_warmup: int = 10,
+    num_runs: int = 100,
+    max_tokens: int = 100,
+    batch_size: int = 1,
+    prompt: str = "The quick brown fox",
 ) -> Dict:
     """
     Compare two models side by side.
@@ -319,23 +326,33 @@ def compare_models(
     print(f"  Type: {config_a.ffn_type}")
     print(f"  Params: {sum(p.numel() for p in model_a.parameters()):,}")
 
-    print(f"\nLoading Model B...")
+    print(f"\n{'='*60}")
+    print("Benchmarking Model A...")
+    results_a = benchmark_inference(
+        model_a, config_a, tokenizer, device,
+        num_warmup=num_warmup, num_runs=num_runs,
+        max_new_tokens=max_tokens, prompt=prompt, batch_size=batch_size,
+    )
+
+    # Clear GPU memory BEFORE loading Model B so VRAM peak reflects only Model A
+    del model_a
+    if device.startswith("cuda"):
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+
+    print(f"\n{'='*60}")
+    print("Loading Model B...")
     model_b, config_b = load_model(model_b_path, device)
     print(f"  Type: {config_b.ffn_type}")
     print(f"  Params: {sum(p.numel() for p in model_b.parameters()):,}")
 
     print(f"\n{'='*60}")
-    print("Benchmarking Model A...")
-    results_a = benchmark_inference(model_a, config_a, tokenizer, device)
-
-    # Clear GPU memory
-    del model_a
-    if device.startswith("cuda"):
-        torch.cuda.empty_cache()
-
-    print(f"\n{'='*60}")
     print("Benchmarking Model B...")
-    results_b = benchmark_inference(model_b, config_b, tokenizer, device)
+    results_b = benchmark_inference(
+        model_b, config_b, tokenizer, device,
+        num_warmup=num_warmup, num_runs=num_runs,
+        max_new_tokens=max_tokens, prompt=prompt, batch_size=batch_size,
+    )
 
     # Compute comparison
     comparison = {
@@ -426,7 +443,12 @@ def main():
             args.checkpoint,
             args.compare,
             args.device,
-            args.tokenizer_path
+            args.tokenizer_path,
+            num_warmup=args.num_warmup,
+            num_runs=args.num_runs,
+            max_tokens=args.max_tokens,
+            batch_size=args.batch_size,
+            prompt=args.prompt,
         )
 
         print(f"\n{'='*60}")

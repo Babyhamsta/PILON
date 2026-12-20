@@ -21,7 +21,7 @@ from contextlib import nullcontext
 
 from .core.config import ModelConfig
 from .core.model import PILONTransformer, create_model
-from .core.data import load_tinystories, get_tokenizer, create_dataloader
+from .core.data import load_tinystories, load_text_dataset, get_tokenizer, create_dataloader
 
 
 def device_str(device) -> str:
@@ -398,7 +398,9 @@ def evaluate_checkpoint(
     log_speed: bool = False,
     eval_top_k: Optional[int] = None,
     sft_mode: bool = False,
-    custom_prompts: Optional[List[str]] = None
+    custom_prompts: Optional[List[str]] = None,
+    tokenizer_path: Optional[str] = None,
+    dataset: str = "tinystories",
 ) -> Dict:
     """
     Evaluate a saved checkpoint.
@@ -428,17 +430,27 @@ def evaluate_checkpoint(
     set_runtime_top_k(model, eval_top_k)
 
     # Setup evaluation
-    tokenizer = get_tokenizer()
+    tokenizer = get_tokenizer(tokenizer_path)
     # If model vocab is larger than tokenizer, add SFT special tokens
     if config.vocab_size > len(tokenizer):
         ensure_sft_special_tokens(tokenizer)
-    val_dataset = load_tinystories(
-        tokenizer=tokenizer,
-        max_seq_len=config.max_seq_len,
-        max_tokens=1_000_000,
-        split="validation",
-        streaming=True
-    )
+    if dataset == "tinystories":
+        val_dataset = load_tinystories(
+            tokenizer=tokenizer,
+            max_seq_len=config.max_seq_len,
+            max_tokens=1_000_000,
+            split="validation",
+            streaming=True
+        )
+    else:
+        val_dataset = load_text_dataset(
+            dataset_name=dataset,
+            tokenizer=tokenizer,
+            max_seq_len=config.max_seq_len,
+            max_tokens=1_000_000,
+            split="validation",
+            streaming=True
+        )
     val_loader = create_dataloader(val_dataset, batch_size=4, shuffle=False)
 
     # Compute perplexity
@@ -505,7 +517,9 @@ def run_full_evaluation(
     log_speed: bool = False,
     eval_top_k: Optional[int] = None,
     sft_mode: bool = False,
-    custom_prompts: Optional[List[str]] = None
+    custom_prompts: Optional[List[str]] = None,
+    tokenizer_path: Optional[str] = None,
+    dataset: str = "tinystories",
 ):
     """
     Run full evaluation comparing PILON to baseline.
@@ -527,7 +541,9 @@ def run_full_evaluation(
         log_speed=log_speed,
         eval_top_k=eval_top_k,
         sft_mode=sft_mode,
-        custom_prompts=custom_prompts
+        custom_prompts=custom_prompts,
+        tokenizer_path=tokenizer_path,
+        dataset=dataset,
     )
 
     print(f"  Perplexity: {pilon_results['perplexity']['perplexity']:.2f}")
@@ -550,7 +566,9 @@ def run_full_evaluation(
             log_speed=log_speed,
             eval_top_k=eval_top_k,
             sft_mode=sft_mode,
-            custom_prompts=custom_prompts
+            custom_prompts=custom_prompts,
+            tokenizer_path=tokenizer_path,
+            dataset=dataset,
         )
 
         print(f"  Perplexity: {baseline_results['perplexity']['perplexity']:.2f}")
@@ -589,6 +607,8 @@ def main():
     parser.add_argument("--eval-top-k", type=int, default=None, help="Override runtime top-k for evaluation/generation")
     parser.add_argument("--sft", action="store_true", help="Use SFT instruction template for generation prompts")
     parser.add_argument("--prompt", type=str, default=None, help="Custom prompt for generation (can be used multiple times)", action="append")
+    parser.add_argument("--tokenizer-path", type=str, default=None, help="Optional path to custom tokenizer")
+    parser.add_argument("--dataset", type=str, default="tinystories", help="Validation dataset name or local path")
     args = parser.parse_args()
 
     if args.device.startswith("cuda") and not torch.cuda.is_available():
@@ -613,7 +633,9 @@ def main():
         log_speed=args.log_speed,
         eval_top_k=args.eval_top_k,
         sft_mode=args.sft,
-        custom_prompts=args.prompt
+        custom_prompts=args.prompt,
+        tokenizer_path=args.tokenizer_path,
+        dataset=args.dataset,
     )
 
 

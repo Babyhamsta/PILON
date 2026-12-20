@@ -169,11 +169,12 @@ class InstructionDataset(Dataset):
                 response_tokens = [tid for tid in response_tokens if tid != self.eos_id]
                 response_tokens.append(self.eos_id)
 
-                # Truncate
+                # Truncate (preserve EOS only if response wasn't truncated)
                 if len(prompt_tokens) >= self.max_seq_len:
                     prompt_tokens = prompt_tokens[:self.max_seq_len - 1]
 
                 max_response_len = self.max_seq_len - len(prompt_tokens)
+                was_truncated = len(response_tokens) > max_response_len
                 response_tokens = response_tokens[:max_response_len]
 
                 if len(response_tokens) == 0:
@@ -185,7 +186,8 @@ class InstructionDataset(Dataset):
                     results["valid"].append(False)
                     continue
 
-                response_tokens[-1] = self.eos_id
+                if not was_truncated and response_tokens[-1] != self.eos_id:
+                    response_tokens[-1] = self.eos_id
                 full_tokens = prompt_tokens + response_tokens
                 response_start = len(prompt_tokens)
 
@@ -460,14 +462,15 @@ def run_sft(
     output_dir: Path,
     device: str = "cuda",
     precision: str = "bf16",
-    router_dense_steps: int = 500,
-    router_anneal_steps: int = 500,
+    router_dense_steps: int = 0,
+    router_anneal_steps: int = 0,
     max_seq_len: Optional[int] = None,
     max_samples: Optional[int] = None,
     batch_size: int = 4,
     num_workers: int = 0,
     compile_model: bool = False,
-    freeze_primitives: bool = False
+    freeze_primitives: bool = False,
+    tokenizer_path: Optional[str] = None,
 ) -> PILONTransformer:
     """
     Run supervised fine-tuning on instruction data.
@@ -494,7 +497,7 @@ def run_sft(
     print("=" * 50)
 
     # Setup
-    tokenizer = get_tokenizer()
+    tokenizer = get_tokenizer(tokenizer_path)
     added_tokens = ensure_sft_special_tokens(tokenizer)
     if added_tokens:
         resize_token_embeddings(model, len(tokenizer))
@@ -636,10 +639,11 @@ def run_sft(
     use_scaler = amp_dtype == torch.float16
     scaler = GradScaler("cuda", enabled=use_scaler) if use_scaler else GradScaler("cuda", enabled=False)
 
-    # MoE aux loss weight (if enabled)
+    # MoE aux loss weight (respect CLI/config override instead of overwriting with 0.01)
     aux_loss_weight = 0.0
     if model.is_moe_model() and model.config.primitive_config.moe_config is not None:
-        aux_loss_weight = 0.01
+        cfg_aux = getattr(model.config.primitive_config.moe_config, "aux_loss_weight", None)
+        aux_loss_weight = float(cfg_aux) if cfg_aux is not None else 0.01
         model.config.primitive_config.moe_config.aux_loss_weight = aux_loss_weight
 
     # Enforce MoE routing top-k for SFT (no schedules)
@@ -668,9 +672,10 @@ def run_sft(
     def save_checkpoint(step: int, epoch_idx: int, is_final: bool = False) -> None:
         ckpt_name = "sft_model.pt" if is_final else f"sft_checkpoint_step_{step}.pt"
         save_path = output_dir / ckpt_name
+        raw_model = getattr(model, "_orig_mod", model)
         sft_checkpoint = {
-            "model_state_dict": model.state_dict(),
-            "config": model.config,
+            "model_state_dict": raw_model.state_dict(),
+            "config": raw_model.config,
             "sft_config": config,
             "optimizer_state_dict": optimizer.state_dict(),
             "scaler_state_dict": scaler.state_dict() if use_scaler else None,
@@ -702,6 +707,23 @@ def run_sft(
                 lr_scale = (global_step + 1) / warmup_steps
                 for pg in optimizer.param_groups:
                     pg["lr"] = config.lr * lr_scale
+
+            # Optional MoE router top-k schedule (dense -> anneal -> target top_k)
+            if model.is_moe_model() and (router_dense_steps > 0 or router_anneal_steps > 0):
+                moe_cfg = model.config.primitive_config.moe_config
+                if moe_cfg is not None:
+                    if global_step < router_dense_steps:
+                        sched_k = moe_cfg.n_experts
+                    elif router_anneal_steps > 0 and global_step < router_dense_steps + router_anneal_steps:
+                        frac = (global_step - router_dense_steps) / float(router_anneal_steps)
+                        sched_k = int(round(moe_cfg.n_experts + frac * (moe_cfg.top_k - moe_cfg.n_experts)))
+                        sched_k = max(moe_cfg.top_k, min(moe_cfg.n_experts, sched_k))
+                    else:
+                        sched_k = moe_cfg.top_k
+                    raw_m = getattr(model, "_orig_mod", model)
+                    for layer in raw_m.layers:
+                        if hasattr(layer.ffn, "runtime_top_k"):
+                            layer.ffn.runtime_top_k = sched_k
 
             # Forward pass
             optimizer.zero_grad(set_to_none=True)
@@ -812,11 +834,12 @@ def run_sft(
                             return 0.0
                         return torch.stack([g.norm(2) for g in grads]).mean().item()
 
-                    embed_params = list(model.token_embedding.parameters()) + list(model.position_embedding.parameters())
-                    attn_params = [p for n, p in model.named_parameters() if "attention" in n]
-                    ffn_params = [p for n, p in model.named_parameters() if "ffn" in n]
-                    router_params = [p for n, p in model.named_parameters() if "router" in n]
-                    expert_params = [p for n, p in model.named_parameters() if "experts" in n or "expert_compositions" in n]
+                    raw_model = getattr(model, "_orig_mod", model)
+                    embed_params = list(raw_model.token_embedding.parameters()) + list(raw_model.position_embedding.parameters())
+                    attn_params = [p for n, p in raw_model.named_parameters() if "attention" in n]
+                    ffn_params = [p for n, p in raw_model.named_parameters() if "ffn" in n]
+                    router_params = [p for n, p in raw_model.named_parameters() if "router" in n]
+                    expert_params = [p for n, p in raw_model.named_parameters() if "experts" in n or "expert_compositions" in n]
 
                     embed_gn = grad_norm(embed_params)
                     attn_gn = grad_norm(attn_params)
@@ -904,10 +927,11 @@ def generate_sft_samples(
                 do_sample=True
             )
 
-        response = tokenizer.decode(output_ids[0], skip_special_tokens=True)
+        gen_ids = output_ids[0, input_ids.shape[1]:]
+        response = tokenizer.decode(gen_ids, skip_special_tokens=True)
         samples.append({
             "instruction": instruction,
-            "response": response[len(prompt):]
+            "response": response
         })
 
     # Save samples
@@ -950,10 +974,12 @@ def main():
     parser.add_argument("--n-experts", type=int, default=None, help="Number of experts (must match checkpoint)")
     parser.add_argument("--moe-top-k", "--moe_top_k", type=int, default=None, help="Top-k experts per token for MoE")
     parser.add_argument("--aux-loss-weight", type=float, default=None, help="Auxiliary loss weight for MoE")
-    parser.add_argument("--router-dense-steps", type=int, default=500,
-                        help="Steps of dense routing before annealing (MoE)")
-    parser.add_argument("--router-anneal-steps", type=int, default=500,
-                        help="Steps to anneal router top-k to target (MoE)")
+    parser.add_argument("--router-dense-steps", type=int, default=0,
+                        help="Steps of dense routing before annealing (MoE; 0 = disabled)")
+    parser.add_argument("--router-anneal-steps", type=int, default=0,
+                        help="Steps to anneal router top-k to target (MoE; 0 = disabled)")
+    parser.add_argument("--tokenizer-path", type=str, default=None,
+                        help="Optional path to custom tokenizer")
     parser.add_argument("--batch-size", type=int, default=4, help="Micro batch size per GPU")
     parser.add_argument("--num-workers", type=int, default=4, help="Number of dataloader workers")
     parser.add_argument("--compile", action="store_true", help="Use torch.compile for faster training")
@@ -1038,7 +1064,8 @@ def main():
         batch_size=args.batch_size,
         num_workers=args.num_workers,
         compile_model=args.compile,
-        freeze_primitives=args.freeze_primitives
+        freeze_primitives=args.freeze_primitives,
+        tokenizer_path=args.tokenizer_path,
     )
 
 
