@@ -12,7 +12,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 from typing import Optional, Dict, Any, Union, Tuple
 
-from .primitives import BandPrimitiveBanks, LayerCompositionWeights, ExpertCompositionBank, _RMSNorm
+from .primitives import (
+    BandPrimitiveBanks,
+    LayerCompositionWeights,
+    ExpertCompositionBank,
+    _RMSNorm,
+    activation_quantize,
+)
 
 
 class StandardFFN(nn.Module):
@@ -122,6 +128,15 @@ class CompositionalFFN(nn.Module):
 
         # Reference to shared banks (not owned by this module)
         self.primitive_banks = primitive_banks
+        # Cache band name string to avoid Dynamo recompilation guards on layer_idx lookup
+        self._band_name: Optional[str] = (
+            primitive_banks.get_band_name(layer_idx)
+            if hasattr(primitive_banks, "get_band_name")
+            else None
+        )
+        # Optional offline-folded inference weights (set by fold_for_inference)
+        self._folded_fc1: Optional[Dict[str, Any]] = None
+        self._folded_fc2: Optional[Dict[str, Any]] = None
 
         # Per-layer composition weights (owned by this module)
         self.composition_weights = LayerCompositionWeights(
@@ -349,6 +364,86 @@ class CompositionalFFN(nn.Module):
             return None
         return A_sel, B_sel
 
+    @torch.no_grad()
+    def fold_for_inference(self, mode: str = "auto") -> bool:
+        """Offline-fold static fc1/fc2 compositions for fast eval/inference."""
+        if self._band_name is not None:
+            fc1_bank = self.primitive_banks.fc1_banks[self._band_name]
+            fc2_bank = self.primitive_banks.fc2_banks[self._band_name]
+        else:
+            fc1_bank = self.primitive_banks.get_fc1_bank(self.layer_idx)
+            fc2_bank = self.primitive_banks.get_fc2_bank(self.layer_idx)
+
+        if not (hasattr(fc1_bank, "compute_folded_weights") and hasattr(fc2_bank, "compute_folded_weights")):
+            return False
+
+        fc1_weights = self.composition_weights.get_fc1_weights()
+        fc2_weights = self.composition_weights.get_fc2_weights()
+
+        effective_top_k_fc1 = self.runtime_top_k_fc1
+        if effective_top_k_fc1 is None:
+            effective_top_k_fc1 = self.runtime_top_k if self.runtime_top_k is not None else self.top_k_fc1
+        effective_top_k_fc2 = self.runtime_top_k_fc2
+        if effective_top_k_fc2 is None:
+            effective_top_k_fc2 = self.runtime_top_k if self.runtime_top_k is not None else self.top_k_fc2
+        active_rank = getattr(self, "active_rank", None)
+        active_primitives = getattr(self, "active_primitives", None)
+        effective_n_primitives = self.n_primitives
+        if active_primitives is not None and active_primitives < self.n_primitives:
+            effective_n_primitives = max(1, active_primitives)
+        if effective_top_k_fc1 is not None:
+            effective_top_k_fc1 = min(effective_top_k_fc1, effective_n_primitives)
+        if effective_top_k_fc2 is not None:
+            effective_top_k_fc2 = min(effective_top_k_fc2, effective_n_primitives)
+
+        self._folded_fc1 = fc1_bank.compute_folded_weights(
+            fc1_weights,
+            top_k=effective_top_k_fc1,
+            active_rank=active_rank,
+            active_primitives=active_primitives,
+            mode=mode,
+        )
+        self._folded_fc2 = fc2_bank.compute_folded_weights(
+            fc2_weights,
+            top_k=effective_top_k_fc2,
+            active_rank=active_rank,
+            active_primitives=active_primitives,
+            mode=mode,
+        )
+        return True
+
+    def unfold_for_inference(self) -> None:
+        """Clear offline-folded inference weights."""
+        self._folded_fc1 = None
+        self._folded_fc2 = None
+
+    def train(self, mode: bool = True):
+        if mode:
+            self.unfold_for_inference()
+        return super().train(mode)
+
+    def _apply(self, fn):
+        super()._apply(fn)
+        for cache_name in ("_folded_fc1", "_folded_fc2"):
+            folded = getattr(self, cache_name, None)
+            if folded is not None:
+                for k, v in list(folded.items()):
+                    if isinstance(v, torch.Tensor):
+                        folded[k] = fn(v)
+        return self
+
+    def _run_folded(self, x: torch.Tensor, f: Dict[str, Any]) -> torch.Tensor:
+        if f["ternary"]:
+            x_f32 = x.float()
+            rms_inv = torch.rsqrt(x_f32.square().mean(dim=-1, keepdim=True) + f["input_norm_eps"])
+            x = (x_f32 * rms_inv).to(dtype=x.dtype) * f["input_norm_weight"].to(dtype=x.dtype)
+            if f["activation_bits"] > 0:
+                x, _, _ = activation_quantize(x, f["activation_bits"])
+        if f["mode"] == "low_rank":
+            u = F.linear(x, f["A_weight"].to(dtype=x.dtype))
+            return F.linear(u, f["B_weight"].to(dtype=x.dtype), f["bias"].to(dtype=x.dtype))
+        return F.linear(x, f["W_weight"].to(dtype=x.dtype), f["bias"].to(dtype=x.dtype))
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
         Forward pass using compositional primitives.
@@ -359,9 +454,21 @@ class CompositionalFFN(nn.Module):
         Returns:
             Output tensor (batch, seq, d_model)
         """
-        # Get banks for this layer
-        fc1_bank = self.primitive_banks.get_fc1_bank(self.layer_idx)
-        fc2_bank = self.primitive_banks.get_fc2_bank(self.layer_idx)
+        if not self.training and self._folded_fc1 is not None and self._folded_fc2 is not None:
+            h = self._run_folded(x, self._folded_fc1)
+            h = self.activation(h)
+            out = self._run_folded(h, self._folded_fc2)
+            if self.subln is not None:
+                out = self.subln(out)
+            return out
+
+        # Get banks for this layer (use cached _band_name to avoid Dynamo layer_idx guards)
+        if self._band_name is not None:
+            fc1_bank = self.primitive_banks.fc1_banks[self._band_name]
+            fc2_bank = self.primitive_banks.fc2_banks[self._band_name]
+        else:
+            fc1_bank = self.primitive_banks.get_fc1_bank(self.layer_idx)
+            fc2_bank = self.primitive_banks.get_fc2_bank(self.layer_idx)
 
         # Get composition weights
         fc1_weights = self.composition_weights.get_fc1_weights()
@@ -705,6 +812,12 @@ class MoECompositionalFFN(nn.Module):
 
         # Shared primitive banks (reference, not owned)
         self.primitive_banks = primitive_banks
+        # Cache band name string to avoid Dynamo recompilation guards on layer_idx lookup
+        self._band_name: Optional[str] = (
+            primitive_banks.get_band_name(layer_idx)
+            if hasattr(primitive_banks, "get_band_name")
+            else None
+        )
 
         # Router
         self.router = Router(d_model, n_experts, router_type, router_hidden_dim)
@@ -1075,9 +1188,13 @@ class MoECompositionalFFN(nn.Module):
         """
         batch_size, seq_len, _ = x.shape
 
-        # Get banks for this layer
-        fc1_bank = self.primitive_banks.get_fc1_bank(self.layer_idx)
-        fc2_bank = self.primitive_banks.get_fc2_bank(self.layer_idx)
+        # Get banks for this layer (use cached _band_name to avoid Dynamo layer_idx guards)
+        if self._band_name is not None:
+            fc1_bank = self.primitive_banks.fc1_banks[self._band_name]
+            fc2_bank = self.primitive_banks.fc2_banks[self._band_name]
+        else:
+            fc1_bank = self.primitive_banks.get_fc1_bank(self.layer_idx)
+            fc2_bank = self.primitive_banks.get_fc2_bank(self.layer_idx)
 
         # Router forward
         router_logits = self.router(x)
