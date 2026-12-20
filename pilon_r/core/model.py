@@ -16,6 +16,14 @@ from .config import ModelConfig, PrimitiveConfig, MoEConfig
 from .primitives import BandPrimitiveBanks, LayerCompositionWeights
 from .ffn import create_ffn, CompositionalFFN, MoECompositionalFFN
 from .early_exit import ExitGate
+from .attention import (
+    create_attention,
+    AttentionPrimitiveBanks,
+    RotaryEmbedding,
+    GatedLinearRecurrence,
+    CompositionalGatedRecurrence,
+    HybridAttention,
+)
 
 
 class RMSNorm(nn.Module):
@@ -27,9 +35,10 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # RMSNorm: x * weight / rms(x)
-        rms = torch.sqrt(torch.mean(x ** 2, dim=-1, keepdim=True) + self.eps)
-        return x / rms * self.weight
+        # Upcast to fp32 for reduction to prevent fp16 overflow (|x| > 256 -> inf -> NaN).
+        x_f32 = x.float()
+        rms_inv = torch.rsqrt(x_f32.square().mean(dim=-1, keepdim=True) + self.eps)
+        return (x_f32 * rms_inv).to(dtype=x.dtype) * self.weight.to(dtype=x.dtype)
 
 
 class MultiHeadAttention(nn.Module):
@@ -46,19 +55,27 @@ class MultiHeadAttention(nn.Module):
         n_heads: int,
         d_head: int,
         dropout: float = 0.0,
-        max_seq_len: int = 512
+        max_seq_len: int = 512,
+        pos_encoding: str = "learned",
+        use_qk_norm: bool = False,
     ):
         super().__init__()
         self.d_model = d_model
         self.n_heads = n_heads
         self.d_head = d_head
         self.scale = d_head ** -0.5
+        self.pos_encoding = pos_encoding
+        self.use_qk_norm = use_qk_norm
 
         # QKV projections
         self.q_proj = nn.Linear(d_model, n_heads * d_head, bias=False)
         self.k_proj = nn.Linear(d_model, n_heads * d_head, bias=False)
         self.v_proj = nn.Linear(d_model, n_heads * d_head, bias=False)
         self.out_proj = nn.Linear(n_heads * d_head, d_model, bias=False)
+
+        self.q_norm = RMSNorm(d_head) if use_qk_norm else None
+        self.k_norm = RMSNorm(d_head) if use_qk_norm else None
+        self.rope = RotaryEmbedding(d_head, max_seq_len=max_seq_len) if pos_encoding == "rope" else None
 
         self.dropout = nn.Dropout(dropout)
 
@@ -104,12 +121,20 @@ class MultiHeadAttention(nn.Module):
         k = k.view(batch_size, seq_len, self.n_heads, self.d_head).transpose(1, 2)
         v = v.view(batch_size, seq_len, self.n_heads, self.d_head).transpose(1, 2)
 
+        if self.q_norm is not None:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+
         past_len = 0
         if past_kv is not None:
             past_k, past_v = past_kv
             past_len = past_k.size(2)
+            if self.rope is not None:
+                q, k = self.rope.apply(q, k, offset=past_len, seq_dim=2)
             k = torch.cat([past_k, k], dim=2)
             v = torch.cat([past_v, v], dim=2)
+        elif self.rope is not None:
+            q, k = self.rope.apply(q, k, offset=0, seq_dim=2)
 
         present = (k, v) if use_cache else None
 
@@ -158,7 +183,10 @@ class MultiHeadAttention(nn.Module):
                 if pad_mask is not None:
                     if pad_mask.dtype != attn_mask.dtype:
                         pad_mask = pad_mask.to(dtype=attn_mask.dtype)
-                    attn_mask = attn_mask + pad_mask
+                    # Clamp before minimum so fp32 mask_fill (-1.7e38) never casts to -inf in fp16.
+                    pad_mask = pad_mask.clamp(min=min_val)
+                    # Use minimum instead of addition so doubly-masked entries never overflow in fp16.
+                    attn_mask = torch.minimum(attn_mask, pad_mask)
 
             out = F.scaled_dot_product_attention(
                 q,
@@ -240,6 +268,15 @@ class TransformerBlock(nn.Module):
         exit_threshold: float = 0.5,
         # Ternary stability
         use_subln: bool = False,
+        # Phase C: Attention variant
+        attention_type: str = "standard_mha",
+        attn_primitive_banks: Optional[AttentionPrimitiveBanks] = None,
+        n_attn_primitives: int = 16,
+        attn_top_k: int = 4,
+        n_layers: int = 8,
+        bands: Optional[List[Dict]] = None,
+        pos_encoding: str = "learned",
+        use_qk_norm: bool = False,
     ):
         super().__init__()
         self.layer_idx = layer_idx
@@ -259,13 +296,22 @@ class TransformerBlock(nn.Module):
             self.norm1 = nn.LayerNorm(d_model)
             self.norm2 = nn.LayerNorm(d_model)
 
-        # Attention
-        self.attention = MultiHeadAttention(
+        # Attention (Phase C: use factory for variant selection)
+        self.attention = create_attention(
+            attention_type=attention_type,
             d_model=d_model,
             n_heads=n_heads,
             d_head=d_head,
             dropout=dropout,
-            max_seq_len=max_seq_len
+            max_seq_len=max_seq_len,
+            attn_primitive_banks=attn_primitive_banks,
+            n_attn_primitives=n_attn_primitives,
+            attn_top_k=attn_top_k,
+            layer_idx=layer_idx,
+            n_layers=n_layers,
+            bands=bands,
+            pos_encoding=pos_encoding,
+            use_qk_norm=use_qk_norm,
         )
 
         # FFN (compositional, MoE compositional, or standard)
@@ -292,13 +338,18 @@ class TransformerBlock(nn.Module):
 
         # Early exit gate (Phase B.5c)
         self.exit_gate = ExitGate(d_model) if enable_early_exit else None
+        self._last_skip_count = 0
+        self._last_total_count = 0
+        self._cum_skip_count = 0
+        self._cum_total_count = 0
 
     def forward(
         self,
         x: torch.Tensor,
         attention_mask: Optional[torch.Tensor] = None,
         use_cache: bool = False,
-        past_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        past_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        past_len: int = 0,
     ) -> torch.Tensor:
         """
         Forward pass.
@@ -312,7 +363,10 @@ class TransformerBlock(nn.Module):
         """
         # Attention with residual
         h = self.norm1(x)
-        attn_out = self.attention(h, attention_mask, past_kv=past_kv, use_cache=use_cache)
+        if isinstance(self.attention, (GatedLinearRecurrence, CompositionalGatedRecurrence, HybridAttention)):
+            attn_out = self.attention(h, attention_mask, past_kv=past_kv, use_cache=use_cache, past_len=past_len)
+        else:
+            attn_out = self.attention(h, attention_mask, past_kv=past_kv, use_cache=use_cache)
         if use_cache:
             h, present_kv = attn_out
         else:
@@ -332,6 +386,8 @@ class TransformerBlock(nn.Module):
                 n_skip = skip_mask.sum().item()
                 self._last_skip_count = int(n_skip)
                 self._last_total_count = int(n_total)
+                self._cum_skip_count += int(n_skip)
+                self._cum_total_count += int(n_total)
                 if skip_mask.all():
                     skip_all = True
             else:
@@ -343,7 +399,8 @@ class TransformerBlock(nn.Module):
             self._last_exit_confidence = None
 
         if skip_all:
-            # All tokens skip FFN
+            # All tokens skip FFN (clear stale aux loss from prior step)
+            self._last_aux_loss = 0.0
             if use_cache:
                 return x, present_kv
             return x
@@ -371,9 +428,9 @@ class TransformerBlock(nn.Module):
 
             ffn_out = ffn_out.squeeze(0)  # (N_compute, D)
 
-            # Scatter back
+            # Scatter back (match dtype under autocast where RMSNorm may return fp32)
             full_ffn = torch.zeros_like(h_flat)
-            full_ffn.index_copy_(0, compute_indices, ffn_out)
+            full_ffn.index_copy_(0, compute_indices, ffn_out.to(dtype=full_ffn.dtype))
             h = full_ffn.view(B, S, D)
         else:
             if self.checkpoint_ffn and self.training:
@@ -448,9 +505,12 @@ class PILONTransformer(nn.Module):
         super().__init__()
         self.config = config
 
-        # Token and position embeddings
+        # Token and position embeddings (RoPE skips learned position table)
         self.token_embedding = nn.Embedding(config.vocab_size, config.d_model)
-        self.position_embedding = nn.Embedding(config.max_seq_len, config.d_model)
+        if config.pos_encoding == "rope":
+            self.position_embedding = None
+        else:
+            self.position_embedding = nn.Embedding(config.max_seq_len, config.d_model)
 
         self.dropout = nn.Dropout(config.dropout)
 
@@ -471,6 +531,31 @@ class PILONTransformer(nn.Module):
                 ternary=pc.ternary_primitives,
                 activation_bits=pc.activation_bits,
             )
+
+        # Track whether attention uses recurrence (affects cache format)
+        self._attn_uses_recurrence = config.attention_type in (
+            "gated_recurrence", "compositional_recurrence", "hybrid"
+        )
+
+        # Create attention primitive banks if using compositional attention
+        self.attn_primitive_banks = None
+        needs_attn_banks = config.attention_type in ("compositional_mha", "compositional_recurrence")
+        if needs_attn_banks:
+            pc = config.primitive_config
+            bands = [{"name": b.name, "layers": b.layers} for b in pc.bands]
+            self.attn_primitive_banks = AttentionPrimitiveBanks(
+                d_model=config.d_model,
+                n_heads=config.n_heads,
+                d_head=config.d_head,
+                n_primitives=config.n_attn_primitives,
+                rank=config.attn_rank,
+                bands=bands,
+                ternary=pc.ternary_primitives,
+                activation_bits=pc.activation_bits,
+            )
+
+        # Band config dicts for attention factory (always compute from primitive_config)
+        attn_bands = [{"name": b.name, "layers": b.layers} for b in config.primitive_config.bands]
 
         # Get MoE config if present
         moe_config = None
@@ -514,6 +599,15 @@ class PILONTransformer(nn.Module):
                 enable_early_exit=config.enable_early_exit,
                 exit_threshold=config.exit_threshold,
                 use_subln=use_subln,
+                # Phase C attention params
+                attention_type=config.attention_type,
+                attn_primitive_banks=self.attn_primitive_banks,
+                n_attn_primitives=config.n_attn_primitives,
+                attn_top_k=config.attn_top_k,
+                n_layers=config.n_layers,
+                bands=attn_bands,
+                pos_encoding=config.pos_encoding,
+                use_qk_norm=config.use_qk_norm,
             )
             for i in range(config.n_layers)
         ])
@@ -533,15 +627,17 @@ class PILONTransformer(nn.Module):
     def _init_weights(self):
         """Initialize weights."""
         nn.init.normal_(self.token_embedding.weight, mean=0, std=0.02)
-        nn.init.normal_(self.position_embedding.weight, mean=0, std=0.02)
+        if self.position_embedding is not None:
+            nn.init.normal_(self.position_embedding.weight, mean=0, std=0.02)
 
     def forward(
         self,
         input_ids: torch.Tensor,
         attention_mask: Optional[torch.Tensor] = None,
         labels: Optional[torch.Tensor] = None,
-        past_key_values: Optional[List[Tuple[torch.Tensor, torch.Tensor]]] = None,
-        use_cache: bool = False
+        past_key_values: Optional[List] = None,
+        use_cache: bool = False,
+        past_len_override: Optional[int] = None,
     ) -> Dict[str, torch.Tensor]:
         """
         Forward pass.
@@ -550,6 +646,9 @@ class PILONTransformer(nn.Module):
             input_ids: Token IDs (batch, seq)
             attention_mask: Optional attention mask
             labels: Optional labels for loss computation
+            past_key_values: Cached states from prior forward pass
+            use_cache: Whether to return cached states
+            past_len_override: Explicit position offset for recurrence models
 
         Returns:
             Dictionary with 'logits', optionally 'loss', and 'aux_loss' (for MoE)
@@ -558,10 +657,18 @@ class PILONTransformer(nn.Module):
 
         # Get embeddings (offset positions if using KV cache)
         past_len = 0
-        if past_key_values is not None and len(past_key_values) > 0:
-            past_len = past_key_values[0][0].size(2)
-        positions = torch.arange(past_len, past_len + seq_len, device=input_ids.device).unsqueeze(0)
-        x = self.token_embedding(input_ids) + self.position_embedding(positions)
+        if past_len_override is not None:
+            past_len = past_len_override
+        elif past_key_values is not None and len(past_key_values) > 0:
+            for c in past_key_values:
+                if isinstance(c, tuple):
+                    # MHA cache: (K, V) where K is (B, H, T, D)
+                    past_len = c[0].size(2)
+                    break
+        x = self.token_embedding(input_ids)
+        if self.position_embedding is not None:
+            positions = torch.arange(past_len, past_len + seq_len, device=input_ids.device).unsqueeze(0)
+            x = x + self.position_embedding(positions)
         x = self.dropout(x)
 
         # Transform attention mask if provided
@@ -576,8 +683,11 @@ class PILONTransformer(nn.Module):
                     dtype=attention_mask.dtype
                 )
                 attention_mask = torch.cat([pad, attention_mask], dim=1)
-            # Convert (batch, seq) mask to (batch, 1, 1, seq) for broadcasting
-            attn_mask = (1.0 - attention_mask.unsqueeze(1).unsqueeze(2)) * -1e9
+            # Convert (batch, seq) mask to (batch, 1, 1, seq) for broadcasting.
+            # Use autocast dtype finfo.min / 2 so fp16 never overflows to -inf when cast.
+            mask_dtype = torch.get_autocast_gpu_dtype() if (x.is_cuda and torch.is_autocast_enabled()) else x.dtype
+            mask_fill = torch.finfo(mask_dtype).min / 2.0
+            attn_mask = (1.0 - attention_mask.to(dtype=x.dtype).unsqueeze(1).unsqueeze(2)) * mask_fill
 
         # Apply transformer blocks and collect aux_losses
         total_aux_loss = 0.0
@@ -588,10 +698,10 @@ class PILONTransformer(nn.Module):
             if past_key_values is not None:
                 past_kv = past_key_values[i]
             if use_cache:
-                x, present_kv = layer(x, attn_mask, use_cache=True, past_kv=past_kv)
+                x, present_kv = layer(x, attn_mask, use_cache=True, past_kv=past_kv, past_len=past_len)
                 present_key_values.append(present_kv)
             else:
-                x = layer(x, attn_mask)
+                x = layer(x, attn_mask, past_len=past_len)
             total_aux_loss = total_aux_loss + layer.get_aux_loss()
             if self.training:
                 layer_exit_conf = layer.get_exit_confidence()
@@ -610,12 +720,11 @@ class PILONTransformer(nn.Module):
         if self.training and exit_confidences:
             output["exit_confidences"] = torch.stack(exit_confidences, dim=0)
 
-        # Include aux_loss for MoE (even when currently zero) so train loop can
-        # consistently apply configured aux weighting.
+        # Include aux_loss for MoE (averaged across layers so weight is depth-invariant)
         if isinstance(total_aux_loss, torch.Tensor):
-            output["aux_loss"] = total_aux_loss
+            output["aux_loss"] = total_aux_loss / max(1, len(self.layers))
         elif total_aux_loss != 0.0:
-            output["aux_loss"] = total_aux_loss
+            output["aux_loss"] = total_aux_loss / max(1, len(self.layers))
 
         # Compute loss if labels provided
         if labels is not None:
@@ -692,30 +801,47 @@ class PILONTransformer(nn.Module):
 
         autocast_ctx = torch.autocast("cuda", dtype=amp_dtype) if amp_dtype is not None else nullcontext()
 
+        uses_recurrence = self._attn_uses_recurrence
+        recurrence_step = 0  # Track position offset for recurrence models
+        self.reset_early_exit_metrics()
+
         with torch.inference_mode(), autocast_ctx:
             for _ in range(max_new_tokens):
-                # Truncate to max_seq_len if needed
+                # Keep sequence length within max_seq_len without full prefill resets for MHA caches
                 if input_ids.size(1) > self.config.max_seq_len:
+                    overflow = input_ids.size(1) - self.config.max_seq_len
                     input_ids = input_ids[:, -self.config.max_seq_len:]
                     if attention_mask is not None:
                         attention_mask = attention_mask[:, -self.config.max_seq_len:]
-                    past_key_values = None
+                    if past_key_values is not None and len(past_key_values) > 0 and all(isinstance(c, tuple) for c in past_key_values):
+                        keep = self.config.max_seq_len - 1
+                        past_key_values = [
+                            (pk[:, :, -keep:, :], pv[:, :, -keep:, :]) if isinstance(pk, torch.Tensor) else (pk, pv)
+                            for (pk, pv) in past_key_values
+                        ]
+                    else:
+                        past_key_values = None
+                        recurrence_step = 0
 
                 if past_key_values is None:
                     idx_cond = input_ids
                     attn = attention_mask
+                    past_len_override = None
                 else:
                     idx_cond = input_ids[:, -1:]
-                    attn = None
+                    attn = attention_mask
+                    past_len_override = recurrence_step if uses_recurrence else None
 
                 outputs = self.forward(
                     idx_cond,
                     attention_mask=attn,
                     past_key_values=past_key_values,
-                    use_cache=True
+                    use_cache=True,
+                    past_len_override=past_len_override,
                 )
                 logits = outputs["logits"][:, -1, :]  # Get last token logits
                 past_key_values = outputs.get("past_key_values", None)
+                recurrence_step = input_ids.size(1)  # Track total tokens for position offset
 
                 # Apply temperature (skip if 0, will use argmax below)
                 if temperature > 0 and temperature != 1.0:
@@ -831,8 +957,14 @@ class PILONTransformer(nn.Module):
                         n_swapped += 1
         return n_swapped
 
+    def reset_early_exit_metrics(self) -> None:
+        """Reset cumulative early-exit skip counters across all layers."""
+        for layer in self.layers:
+            layer._cum_skip_count = 0
+            layer._cum_total_count = 0
+
     def get_early_exit_metrics(self) -> Optional[Dict[str, Any]]:
-        """Get skip counts per layer for early exit."""
+        """Get cumulative skip counts per layer for early exit (falls back to last pass)."""
         has_exit = False
         skip_ratios = {}
         total_skips = 0
@@ -840,8 +972,12 @@ class PILONTransformer(nn.Module):
         for i, layer in enumerate(self.layers):
             if layer.enable_early_exit and layer.exit_gate is not None:
                 has_exit = True
-                skip = layer._last_skip_count
-                total = layer._last_total_count
+                if getattr(layer, "_cum_total_count", 0) > 0:
+                    skip = layer._cum_skip_count
+                    total = layer._cum_total_count
+                else:
+                    skip = layer._last_skip_count
+                    total = layer._last_total_count
                 ratio = skip / max(total, 1)
                 skip_ratios[f"layer_{i}"] = ratio
                 total_skips += skip
@@ -872,21 +1008,31 @@ class PILONTransformer(nn.Module):
         ffn_params = 0
         router_params = 0
         expert_params = 0
+        subln_params = 0
+        exit_gate_params = 0
 
         for layer in self.layers:
             if isinstance(layer.ffn, CompositionalFFN):
                 ffn_params += sum(p.numel() for p in layer.ffn.composition_weights.parameters())
+                if getattr(layer.ffn, "subln", None) is not None:
+                    subln_params += sum(p.numel() for p in layer.ffn.subln.parameters())
             elif isinstance(layer.ffn, MoECompositionalFFN):
                 # Count router and expert composition params separately
                 router_params += sum(p.numel() for p in layer.ffn.router.parameters())
                 expert_params += sum(p.numel() for p in layer.ffn.expert_compositions.parameters())
+                if getattr(layer.ffn, "subln", None) is not None:
+                    subln_params += sum(p.numel() for p in layer.ffn.subln.parameters())
             else:
                 ffn_params += sum(p.numel() for p in layer.ffn.parameters())
+            if getattr(layer, "exit_gate", None) is not None:
+                exit_gate_params += sum(p.numel() for p in layer.exit_gate.parameters())
 
         counts = {
-            "embedding": self.token_embedding.weight.numel() + self.position_embedding.weight.numel(),
+            "embedding": self.token_embedding.weight.numel() + (
+                self.position_embedding.weight.numel() if self.position_embedding is not None else 0
+            ),
             "attention": sum(
-                sum(p.numel() for p in layer.attention.parameters())
+                sum(p.numel() for n, p in layer.attention.named_parameters() if "attn_banks" not in n)
                 for layer in self.layers
             ),
             "ffn": ffn_params,
@@ -894,12 +1040,25 @@ class PILONTransformer(nn.Module):
                 sum(p.numel() for p in layer.norm1.parameters()) +
                 sum(p.numel() for p in layer.norm2.parameters())
                 for layer in self.layers
-            ) + sum(p.numel() for p in self.final_norm.parameters()),
+            ) + sum(p.numel() for p in self.final_norm.parameters()) + subln_params,
         }
 
         if self.primitive_banks is not None:
             counts["primitive_banks"] = sum(
                 p.numel() for p in self.primitive_banks.parameters()
+            )
+            warm_params = 0
+            for bank in list(self.primitive_banks.fc1_banks.values()) + list(self.primitive_banks.fc2_banks.values()):
+                if hasattr(bank, "A_warm") and bank.A_warm is not None:
+                    warm_params += bank.A_warm.numel()
+                if hasattr(bank, "B_warm") and bank.B_warm is not None:
+                    warm_params += bank.B_warm.numel()
+            if warm_params > 0:
+                counts["primitive_banks_warm"] = warm_params
+
+        if self.attn_primitive_banks is not None:
+            counts["attn_primitive_banks"] = sum(
+                p.numel() for p in self.attn_primitive_banks.parameters()
             )
 
         # Add MoE-specific parameter counts
@@ -907,6 +1066,8 @@ class PILONTransformer(nn.Module):
             counts["router"] = router_params
         if expert_params > 0:
             counts["expert_compositions"] = expert_params
+        if exit_gate_params > 0:
+            counts["exit_gates"] = exit_gate_params
 
         counts["total"] = sum(p.numel() for p in self.parameters())
         return counts

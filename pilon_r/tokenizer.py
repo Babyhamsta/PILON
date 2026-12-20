@@ -238,11 +238,16 @@ class TokenizerWrapper:
         self,
         text: str,
         add_special_tokens: bool = True,
+        return_tensors: Optional[str] = None,
         **kwargs
-    ) -> list[int]:
-        """Encode text to token IDs."""
+    ):
+        """Encode text to token IDs (supports return_tensors='pt')."""
         encoded = self._tokenizer.encode(text)
-        return encoded.ids
+        ids = encoded.ids
+        if return_tensors == "pt":
+            import torch
+            return torch.tensor([ids], dtype=torch.long)
+        return ids
 
     def decode(
         self,
@@ -251,6 +256,8 @@ class TokenizerWrapper:
         **kwargs
     ) -> str:
         """Decode token IDs to text."""
+        if hasattr(token_ids, "tolist"):
+            token_ids = token_ids.tolist()
         return self._tokenizer.decode(token_ids, skip_special_tokens=skip_special_tokens)
 
     def __len__(self) -> int:
@@ -272,9 +279,11 @@ class TokenizerWrapper:
 
         if return_tensors == "pt":
             import torch
+            if not ids:
+                return {"input_ids": torch.empty((1, 0), dtype=torch.long)}
             if isinstance(ids[0], list):
                 # Batch
-                max_len = max(len(x) for x in ids)
+                max_len = max((len(x) for x in ids), default=0)
                 padded = [x + [self.pad_token_id] * (max_len - len(x)) for x in ids]
                 return {"input_ids": torch.tensor(padded)}
             else:

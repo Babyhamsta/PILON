@@ -29,10 +29,10 @@ class _RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # Stay in native dtype (fp16/bf16) — avoids expensive full-tensor fp32 copy.
-        # Fuse two muls into one: x * (rms_inv * weight) saves a kernel launch.
-        rms_inv = torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + self.eps)
-        return x * (rms_inv * self.weight)
+        # Upcast to fp32 for reduction to prevent fp16 overflow (|x| > 256 -> inf -> NaN).
+        x_f32 = x.float()
+        rms_inv = torch.rsqrt(x_f32.square().mean(dim=-1, keepdim=True) + self.eps)
+        return (x_f32 * rms_inv).to(dtype=x.dtype) * self.weight.to(dtype=x.dtype)
 
 
 class _TernaryWeightSTE(torch.autograd.Function):
@@ -47,9 +47,10 @@ class _TernaryWeightSTE(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, w, scale):
-        s = scale.to(dtype=w.dtype)
-        w_ternary = (w / s).round().clamp(-1, 1)
-        return w_ternary * s
+        # Compute division in fp32 so tiny scales (e.g. 1e-8) never underflow to 0 in fp16.
+        s = scale.float().clamp(min=1e-8)
+        w_ternary = (w.float() / s).round().clamp(-1, 1)
+        return (w_ternary * s).to(dtype=w.dtype)
 
     @staticmethod
     def backward(ctx, grad_output):
@@ -68,9 +69,10 @@ class _ActivationSTE(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, scale, Qb):
-        s = scale.to(dtype=x.dtype)
-        x_quant = (x * (Qb / s)).round().clamp(-Qb, Qb)
-        return x_quant * (s / Qb)
+        # Compute scaling in fp32 so tiny/zero activation rows never produce 0*inf=NaN in fp16.
+        s = scale.float().clamp(min=1e-8)
+        x_quant = (x.float() * (Qb / s)).round().clamp(-Qb, Qb)
+        return (x_quant * (s / Qb)).to(dtype=x.dtype)
 
     @staticmethod
     def backward(ctx, grad_output):
@@ -112,9 +114,9 @@ def activation_quantize(x: torch.Tensor, bits: int = 8) -> Tuple[torch.Tensor, t
     """
     if bits <= 0:
         return x, torch.ones(1, device=x.device, dtype=torch.float32), 1.0
-    Qb = 2 ** (bits - 1)
+    Qb = 2 ** (bits - 1) - 1
     with torch.no_grad():
-        scale = x.abs().amax().float().clamp(min=1e-8)
+        scale = x.abs().amax(dim=-1, keepdim=True).float().clamp(min=1e-8)
     x_ste = _ActivationSTE.apply(x, scale, Qb)
     return x_ste, scale, Qb
 
@@ -197,7 +199,7 @@ class PrimitiveBank(nn.Module):
             A_ortho, _ = torch.linalg.qr(A_flat, mode="reduced")
         else:
             A_ortho, _ = torch.linalg.qr(A_flat.T, mode="reduced")
-            A_ortho = A_ortho.T
+            A_ortho = A_ortho.T * math.sqrt(flat_cols / d_in)
         A_ortho = A_ortho.reshape(d_in, n_primitives, rank).permute(1, 0, 2).contiguous()
 
         self.A = nn.Parameter(A_ortho)
@@ -348,7 +350,8 @@ class PrimitiveBank(nn.Module):
         if top_k is not None and top_k < n_primitives:
             # Sparse composition: only use top_k primitives
             top_weights, top_indices = torch.topk(weights, top_k, sorted=False)
-            top_weights = top_weights / (top_weights.sum() + 1e-8)
+            tw_f = top_weights.float()
+            top_weights = (tw_f / (tw_f.sum().detach() + 1e-8)).to(dtype=weights.dtype)
             A = A.index_select(0, top_indices)
             B = B.index_select(0, top_indices)
             weights = top_weights
@@ -437,44 +440,77 @@ class PrimitiveBank(nn.Module):
             rank = self.rank
 
         # Support active primitive scheduling
+        active_n = self.n_primitives
         if active_primitives is not None and active_primitives < self.n_primitives:
-            active_primitives = max(1, active_primitives)
-            A = A[:active_primitives]
-            B = B[:active_primitives]
-            weights = weights[:active_primitives]
-            top_k = min(top_k, active_primitives)
+            active_n = max(1, active_primitives)
+            A = A[:active_n]
+            B = B[:active_n]
+            weights = weights[:active_n]
+            top_k = min(top_k, active_n)
 
-        if top_indices is None:
-            top_weights, top_indices = torch.topk(weights, top_k, sorted=False)
-        else:
-            top_weights = weights.index_select(0, top_indices)
-        # Normalize weights in native dtype (avoid float32 round-trip)
-        top_weights = top_weights / (top_weights.sum() + 1e-8)
-
-        # Gather top-k primitives (or reuse preselected factors when provided).
-        if preselected is not None:
-            if top_indices is None:
-                raise ValueError("preselected factors require top_indices")
-            A_sel, B_sel = preselected
-            top_k = int(A_sel.size(0))
-            if top_weights.numel() != top_k:
-                top_weights = top_weights[:top_k]
-                top_weights = top_weights / (top_weights.sum() + 1e-8)
-            # Quantize preselected (can't use bank cache for these)
-            A_sel, B_sel, scale_A, scale_B = self._quantize_weights(A_sel, B_sel)
-        else:
-            # Use pre-quantized cache if available (index_select is cheap)
-            A_sel, B_sel, scale_A, scale_B = self._quantize_weights_or_cache(top_indices)
-            # Apply rank scheduling to selected primitives
+        # Fast dense full-bank branch: avoids topk + index_select AND never
+        # materializes the massive (B, T, P, d_out) tensor from compute_all_outputs().
+        full_bank_dense = (top_indices is None and preselected is None and top_k >= active_n)
+        if full_bank_dense:
+            top_k = active_n
+            tw_f = weights.float()
+            top_weights = tw_f / (tw_f.sum().detach() + 1e-8) if active_n < self.n_primitives else tw_f
+            if self.ternary:
+                if self._q_cache_valid and self._A_q_cache is not None:
+                    A_sel = self._A_q_cache[:active_n]
+                    B_sel = self._B_q_cache[:active_n]
+                    scale_A = scale_B = torch.ones(1, device=self.A.device, dtype=torch.float32)
+                else:
+                    A_sel, B_sel, scale_A, scale_B = self._quantize_weights(
+                        self.A[:active_n], self.B[:active_n]
+                    )
+            else:
+                A_sel = self.A[:active_n]
+                B_sel = self.B[:active_n]
+                scale_A = scale_B = torch.ones(1, device=self.A.device, dtype=torch.float32)
             if active_rank is not None:
                 A_sel = A_sel[:, :, :active_rank]
                 B_sel = B_sel[:, :active_rank, :]
+        else:
+            if top_indices is None:
+                top_weights, top_indices = torch.topk(weights, top_k, sorted=False)
+            else:
+                if active_primitives is not None and active_primitives < self.n_primitives:
+                    if (top_indices >= active_n).any():
+                        top_weights, top_indices = torch.topk(weights, top_k, sorted=False)
+                        preselected = None
+                    else:
+                        top_weights = weights.index_select(0, top_indices)
+                else:
+                    top_weights = weights.index_select(0, top_indices)
+            # Normalize weights in fp32 (detach denominator to preserve softmax
+            # partition gradient to unselected logits and prevent fp16 underflow).
+            tw_f = top_weights.float()
+            top_weights = tw_f / (tw_f.sum().detach() + 1e-8)
+
+            # Gather top-k primitives (or reuse preselected factors when provided).
+            if preselected is not None:
+                if top_indices is None:
+                    raise ValueError("preselected factors require top_indices")
+                A_sel, B_sel = preselected
+                top_k = int(A_sel.size(0))
+                if top_weights.numel() != top_k:
+                    tw_sub = top_weights[:top_k]
+                    top_weights = tw_sub / (tw_sub.sum().detach() + 1e-8)
+                # Quantize preselected (can't use bank cache for these)
+                A_sel, B_sel, scale_A, scale_B = self._quantize_weights(A_sel, B_sel)
+            else:
+                # Use pre-quantized cache if available (index_select is cheap)
+                A_sel, B_sel, scale_A, scale_B = self._quantize_weights_or_cache(top_indices)
+                # Apply rank scheduling to selected primitives
+                if active_rank is not None:
+                    A_sel = A_sel[:, :, :active_rank]
+                    B_sel = B_sel[:, :active_rank, :]
 
         x, scale_x, Qb = self._quantize_input(x)
 
-        # Scale each primitive by sqrt(weight) and concatenate into a single low-rank map
-        # Stay in native dtype — sqrt of small positive weights is numerically fine in fp16
-        sqrt_w = torch.sqrt(top_weights.to(dtype=A_sel.dtype) + 1e-8)
+        # Compute sqrt(weight) in fp32 so 1e-8 never underflows to 0 in fp16 (NaN grad).
+        sqrt_w = torch.sqrt(top_weights + 1e-8).to(dtype=A_sel.dtype)
         A_sel = A_sel * sqrt_w[:, None, None]
         B_sel = B_sel * sqrt_w[:, None, None]
 
@@ -485,14 +521,15 @@ class PrimitiveBank(nn.Module):
         batch, seq, _ = x.shape
         x_flat = x.reshape(-1, self.d_in)
 
-        # Two GEMMs with shared latent scale/bias
+        # Two GEMMs with shared latent scale/bias.
+        # Scale bias by sqrt_w so U @ B_cat weights bias by w_i (matching reference paths).
         U = x_flat @ A_cat  # (T, k*r)
         if scale.dtype != U.dtype:
             scale = scale.to(dtype=U.dtype)
             bias = bias.to(dtype=U.dtype)
         U = U.view(-1, top_k, rank)
         U.mul_(scale)
-        U.add_(bias)
+        U.add_(bias.view(1, 1, rank) * sqrt_w.to(dtype=U.dtype).view(1, top_k, 1))
         U = U.view(-1, top_k * rank)
 
         out_flat = U @ B_cat  # (T, d_out)
@@ -540,7 +577,8 @@ class PrimitiveBank(nn.Module):
         else:
             top_weights = weights.index_select(0, top_indices)
             top_k = top_indices.numel()
-        top_weights = top_weights / (top_weights.sum() + 1e-8)
+        tw_f = top_weights.float()
+        top_weights = (tw_f / (tw_f.sum().detach() + 1e-8)).to(dtype=weights.dtype)
 
         # Only gather the selected primitives (use cache if available)
         A_sel, B_sel, scale_A, scale_B = self._quantize_weights_or_cache(top_indices)
@@ -607,13 +645,14 @@ class PrimitiveBank(nn.Module):
                 active_primitives=active_primitives
             )
 
-        # Dense path: compute all primitive outputs once, then mix
-        all_outputs = self.compute_all_outputs(
+        # Dense path: use fused low-rank GEMMs instead of materializing (B, T, P, d_out).
+        return self.forward_topk_fused(
             x,
+            weights,
+            top_k=n_primitives,
             active_rank=active_rank,
-            active_primitives=active_primitives
+            active_primitives=active_primitives,
         )
-        return torch.einsum("bspd,p->bsd", all_outputs, weights)
 
     def _forward_loop(
         self,
@@ -630,8 +669,8 @@ class PrimitiveBank(nn.Module):
         """
         batch, seq, _ = x.shape
 
-        A = self.A[:, :, :active_rank] if active_rank is not None else self.A
-        B = self.B[:, :active_rank, :] if active_rank is not None else self.B
+        A = self.A
+        B = self.B
         if active_rank is not None:
             scale = self.latent_scale[:active_rank]
             bias = self.latent_bias[:active_rank]
@@ -650,13 +689,17 @@ class PrimitiveBank(nn.Module):
         n_primitives = A.size(0)
         if top_k is not None and top_k < n_primitives:
             top_weights, top_indices = torch.topk(weights, top_k, sorted=False)
-            top_weights = top_weights / (top_weights.sum() + 1e-8)
+            tw_f = top_weights.float()
+            top_weights = (tw_f / (tw_f.sum().detach() + 1e-8)).to(dtype=weights.dtype)
         else:
             top_indices = torch.arange(n_primitives, device=x.device)
             top_weights = weights
 
-        # Ternary quantization (no-op when ternary=False)
+        # Ternary quantization on full rank before slicing (consistent with other paths)
         A, B, scale_A, scale_B = self._quantize_weights(A, B)
+        if active_rank is not None:
+            A = A[:, :, :active_rank]
+            B = B[:, :active_rank, :]
         x, scale_x, Qb = self._quantize_input(x)
         out = torch.zeros(batch, seq, self.d_out, device=x.device, dtype=x.dtype)
 
@@ -691,8 +734,8 @@ class PrimitiveBank(nn.Module):
         batch, seq, _ = x.shape
 
         # Support rank scheduling
-        A = self.A[:, :, :active_rank] if active_rank is not None else self.A
-        B = self.B[:, :active_rank, :] if active_rank is not None else self.B
+        A = self.A
+        B = self.B
         if active_rank is not None:
             scale = self.latent_scale[:active_rank]
             bias = self.latent_bias[:active_rank]
@@ -706,8 +749,11 @@ class PrimitiveBank(nn.Module):
             A = A[:active_primitives]
             B = B[:active_primitives]
 
-        # Ternary quantization (no-op when ternary=False)
+        # Ternary quantization on full rank before slicing (consistent with other paths)
         A, B, scale_A, scale_B = self._quantize_weights(A, B)
+        if active_rank is not None:
+            A = A[:, :, :active_rank]
+            B = B[:, :active_rank, :]
         x, scale_x, Qb = self._quantize_input(x)
         x_flat = x.reshape(-1, self.d_in)
 

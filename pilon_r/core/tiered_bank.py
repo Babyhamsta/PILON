@@ -56,7 +56,7 @@ class TieredPrimitiveBank(nn.Module):
             A_ortho, _ = torch.linalg.qr(A_flat, mode="reduced")
         else:
             A_ortho, _ = torch.linalg.qr(A_flat.T, mode="reduced")
-            A_ortho = A_ortho.T
+            A_ortho = A_ortho.T * math.sqrt(flat_cols / d_in)
         A_all = A_ortho.reshape(d_in, n_primitives, rank).permute(1, 0, 2).contiguous()
         B_all = torch.randn(n_primitives, rank, d_out) * std_b
 
@@ -101,7 +101,37 @@ class TieredPrimitiveBank(nn.Module):
             "usage_counts", torch.zeros(n_primitives), persistent=True
         )
 
-    # --- Properties to match PrimitiveBank interface ---
+    # --- Properties & lifecycle helpers to match PrimitiveBank interface ---
+
+    def _apply(self, fn, recurse=True):
+        """Keep A_warm and B_warm pinned on CPU even when model is moved to CUDA."""
+        a_warm = self._buffers.pop("A_warm", None)
+        b_warm = self._buffers.pop("B_warm", None)
+        try:
+            res = super()._apply(fn, recurse=recurse)
+        finally:
+            target_dtype = self.A_hot.dtype if hasattr(self, "A_hot") else None
+            for name, buf in (("A_warm", a_warm), ("B_warm", b_warm)):
+                if buf is not None:
+                    if target_dtype is not None and buf.dtype != target_dtype:
+                        buf = buf.to(dtype=target_dtype)
+                    if buf.device.type != "cpu":
+                        buf = buf.cpu()
+                    if buf.numel() > 0 and torch.cuda.is_available() and not buf.is_pinned():
+                        try:
+                            buf = buf.pin_memory()
+                        except RuntimeError:
+                            pass
+                    self._buffers[name] = buf
+        return res
+
+    def prepare_q_cache(self) -> None:
+        """No-op for compatibility with PrimitiveBank interface."""
+        return None
+
+    def invalidate_q_cache(self) -> None:
+        """No-op for compatibility with PrimitiveBank interface."""
+        return None
 
     @property
     def A(self) -> nn.Parameter:
@@ -129,8 +159,9 @@ class TieredPrimitiveBank(nn.Module):
 
         # Extract weights for hot primitives only
         hot_weights = weights[self.hot_indices]
-        # Re-normalize so hot weights sum to 1
-        hot_sum = hot_weights.sum()
+        # Re-normalize so hot weights sum to 1 (detach denominator to preserve
+        # gradient flow to warm-tier logits via full softmax partition).
+        hot_sum = hot_weights.sum().detach()
         if hot_sum > 1e-8:
             hot_weights = hot_weights / hot_sum
         return hot_weights
@@ -163,7 +194,7 @@ class TieredPrimitiveBank(nn.Module):
 
         if effective_top_k is not None and effective_top_k < n_hot:
             top_w, top_idx = torch.topk(hot_weights, effective_top_k, sorted=False)
-            top_w = top_w / (top_w.sum() + 1e-8)
+            top_w = top_w / (top_w.sum().detach() + 1e-8)
             A = A.index_select(0, top_idx)
             B = B.index_select(0, top_idx)
             hot_weights = top_w
@@ -208,9 +239,10 @@ class TieredPrimitiveBank(nn.Module):
         if top_indices is not None:
             top_idx = self._global_to_hot_indices(top_indices)
             if top_idx is None:
-                # Some indices aren't hot; fall back to topk on hot weights
+                # Some indices aren't hot; fall back to topk on hot weights and discard stale preselected
                 actual_k = min(top_k, self.n_hot)
                 top_w, top_idx = torch.topk(hot_weights, actual_k, sorted=False)
+                preselected = None
             else:
                 top_w = hot_weights.index_select(0, top_idx)
         else:
@@ -221,14 +253,14 @@ class TieredPrimitiveBank(nn.Module):
         actual_k = top_idx.numel()
 
         top_w = top_w.float()
-        top_w = top_w / (top_w.sum() + 1e-8)
+        top_w = top_w / (top_w.sum().detach() + 1e-8)
 
         if preselected is not None:
             A_sel, B_sel = preselected
             actual_k = int(A_sel.size(0))
             if top_w.numel() != actual_k:
                 top_w = top_w[:actual_k]
-                top_w = top_w / (top_w.sum() + 1e-8)
+                top_w = top_w / (top_w.sum().detach() + 1e-8)
         else:
             A_sel = A.index_select(0, top_idx)
             B_sel = B.index_select(0, top_idx)
@@ -249,7 +281,7 @@ class TieredPrimitiveBank(nn.Module):
             bias = bias.to(dtype=U.dtype)
         U = U.view(-1, actual_k, rank)
         U.mul_(scale)
-        U.add_(bias)
+        U.add_(bias.view(1, 1, rank) * sqrt_w.to(dtype=U.dtype).view(1, actual_k, 1))
         U = U.view(-1, actual_k * rank)
 
         out_flat = U @ B_cat
@@ -519,6 +551,8 @@ class TieredPrimitiveBank(nn.Module):
                     for key in ("exp_avg", "exp_avg_sq"):
                         if key in state:
                             state[key][hot_slot].zero_()
+                    if "step_row" in state:
+                        state["step_row"][hot_slot] = 0
 
     @classmethod
     def from_primitive_bank(
