@@ -178,6 +178,7 @@ class PrimitiveBank(nn.Module):
         name: str = "bank",
         ternary: bool = False,
         activation_bits: int = 8,
+        primitive_ranks: Optional[List[int]] = None,
     ):
         super().__init__()
         self.d_in = d_in
@@ -187,27 +188,58 @@ class PrimitiveBank(nn.Module):
         self.name = name
         self.ternary = ternary
         self.activation_bits = activation_bits
+        self.primitive_ranks: Optional[List[int]] = (
+            [int(r) for r in primitive_ranks] if primitive_ranks is not None else None
+        )
 
-        # Packed tensors for vectorized computation
-        # Using Kaiming-like initialization adapted for low-rank
-        std_b = 1.0 / math.sqrt(rank)
+        if self.primitive_ranks is not None:
+            # H9: Packed 2D power-law heterogeneous rank bank
+            if len(self.primitive_ranks) != n_primitives:
+                raise ValueError(
+                    f"len(primitive_ranks)={len(self.primitive_ranks)} != n_primitives={n_primitives}"
+                )
+            if any(r <= 0 for r in self.primitive_ranks):
+                raise ValueError("All entries in primitive_ranks must be > 0")
+            self.total_rank = int(sum(self.primitive_ranks))
+            flat_cols = self.total_rank
+            A_flat = torch.randn(d_in, flat_cols)
+            if d_in >= flat_cols:
+                A_ortho, _ = torch.linalg.qr(A_flat, mode="reduced")
+            else:
+                A_ortho, _ = torch.linalg.qr(A_flat.T, mode="reduced")
+                A_ortho = A_ortho.T * math.sqrt(flat_cols / d_in)
+            self.A = nn.Parameter(A_ortho.contiguous())
 
-        # Orthogonalize A across primitives at init (CPU-side is fine)
-        flat_cols = n_primitives * rank
-        A_flat = torch.randn(d_in, flat_cols)
-        if d_in >= flat_cols:
-            A_ortho, _ = torch.linalg.qr(A_flat, mode="reduced")
+            B_slices = [torch.randn(r_p, d_out) * (1.0 / math.sqrt(r_p)) for r_p in self.primitive_ranks]
+            self.B = nn.Parameter(torch.cat(B_slices, dim=0).contiguous())
+            self.latent_scale = nn.Parameter(torch.ones(self.total_rank))
+            self.latent_bias = nn.Parameter(torch.zeros(self.total_rank))
+            rank_to_prim = torch.repeat_interleave(
+                torch.arange(n_primitives, dtype=torch.long),
+                torch.tensor(self.primitive_ranks, dtype=torch.long),
+            )
+            self.register_buffer("rank_to_prim", rank_to_prim, persistent=False)
         else:
-            A_ortho, _ = torch.linalg.qr(A_flat.T, mode="reduced")
-            A_ortho = A_ortho.T * math.sqrt(flat_cols / d_in)
-        A_ortho = A_ortho.reshape(d_in, n_primitives, rank).permute(1, 0, 2).contiguous()
+            # Uniform 3D bank: packed tensors for vectorized computation
+            self.total_rank = int(n_primitives * rank)
+            std_b = 1.0 / math.sqrt(rank)
 
-        self.A = nn.Parameter(A_ortho)
-        self.B = nn.Parameter(torch.randn(n_primitives, rank, d_out) * std_b)
+            # Orthogonalize A across primitives at init (CPU-side is fine)
+            flat_cols = n_primitives * rank
+            A_flat = torch.randn(d_in, flat_cols)
+            if d_in >= flat_cols:
+                A_ortho, _ = torch.linalg.qr(A_flat, mode="reduced")
+            else:
+                A_ortho, _ = torch.linalg.qr(A_flat.T, mode="reduced")
+                A_ortho = A_ortho.T * math.sqrt(flat_cols / d_in)
+            A_ortho = A_ortho.reshape(d_in, n_primitives, rank).permute(1, 0, 2).contiguous()
 
-        # Latent affine transform in rank space (shared across primitives)
-        self.latent_scale = nn.Parameter(torch.ones(rank))
-        self.latent_bias = nn.Parameter(torch.zeros(rank))
+            self.A = nn.Parameter(A_ortho)
+            self.B = nn.Parameter(torch.randn(n_primitives, rank, d_out) * std_b)
+
+            # Latent affine transform in rank space (shared across primitives)
+            self.latent_scale = nn.Parameter(torch.ones(rank))
+            self.latent_bias = nn.Parameter(torch.zeros(rank))
 
         # Ternary quantization support
         if ternary:
@@ -570,6 +602,34 @@ class PrimitiveBank(nn.Module):
         - Zero CPU-GPU syncs
         - Zero `(T, P, d_out)` materialization
         """
+        # H9: Packed 2D power-law heterogeneous-rank path (zero Python loops, zero syncs)
+        if self.primitive_ranks is not None:
+            if self.ternary:
+                if (
+                    self._q_cache_valid
+                    and self._A_q_cache is not None
+                    and self._B_q_cache is not None
+                ):
+                    A_cat = self._A_q_cache
+                    B_cat = self._B_q_cache
+                else:
+                    A_cat, B_cat, _, _ = self._quantize_weights(self.A, self.B)
+            else:
+                A_cat = self.A
+                B_cat = self.B
+
+            x, _, _ = self._quantize_input(x)
+            batch, seq, _ = x.shape
+            x_flat = x.reshape(-1, self.d_in)
+            tw_col = token_weights.index_select(1, self.rank_to_prim)
+            U = x_flat @ A_cat
+            U = (
+                U * self.latent_scale.to(dtype=U.dtype)
+                + self.latent_bias.to(dtype=U.dtype)
+            ) * tw_col.to(dtype=U.dtype)
+            out_flat = U @ B_cat
+            return out_flat.view(batch, seq, self.d_out)
+
         active_n = self.n_primitives
         if active_primitives is not None and active_primitives < self.n_primitives:
             active_n = max(1, int(active_primitives))
@@ -971,6 +1031,8 @@ class PrimitiveBank(nn.Module):
 
     def parameter_count(self) -> int:
         """Total parameters in this bank."""
+        if self.primitive_ranks is not None:
+            return self.d_in * self.total_rank + self.total_rank * self.d_out + 2 * self.total_rank
         # A: (n_primitives, d_in, rank) + B: (n_primitives, rank, d_out)
         return self.n_primitives * (self.d_in * self.rank + self.rank * self.d_out) + 2 * self.rank
 
@@ -997,6 +1059,7 @@ class BandPrimitiveBanks(nn.Module):
         swap_interval: int = 100,     # Steps between hot/warm swaps
         ternary: bool = False,        # Ternary weight quantization
         activation_bits: int = 8,     # Activation quantization bitwidth
+        primitive_ranks: Optional[List[int]] = None,  # H9: per-primitive heterogeneous ranks
     ):
         super().__init__()
         self.d_model = d_model
@@ -1008,6 +1071,7 @@ class BandPrimitiveBanks(nn.Module):
         self.n_hot = n_hot
         self.ternary = ternary
         self.activation_bits = activation_bits
+        self.primitive_ranks = list(primitive_ranks) if primitive_ranks is not None else None
 
         # Create layer -> band mapping
         self.layer_to_band: Dict[int, str] = {}
@@ -1053,6 +1117,7 @@ class BandPrimitiveBanks(nn.Module):
                     name=f"{band_name}_fc1",
                     ternary=ternary,
                     activation_bits=activation_bits,
+                    primitive_ranks=self.primitive_ranks,
                 )
 
             if share_fc1_fc2:
@@ -1084,6 +1149,7 @@ class BandPrimitiveBanks(nn.Module):
                         name=f"{band_name}_fc2",
                         ternary=ternary,
                         activation_bits=activation_bits,
+                        primitive_ranks=self.primitive_ranks,
                     )
 
     def get_fc1_bank(self, layer_idx: int) -> PrimitiveBank:

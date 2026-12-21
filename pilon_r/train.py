@@ -27,6 +27,7 @@ from torch.optim import Optimizer
 from torch.amp import GradScaler, autocast
 
 from .core.config import (
+    BandConfig,
     ModelConfig,
     MoEConfig,
     TrainingConfig,
@@ -1135,6 +1136,34 @@ def train_v2(args: argparse.Namespace) -> None:
                 f"{[(b.name, b.layers) for b in model_config.primitive_config.bands]}"
             )
 
+    # H9: Global shared primitive bank (one band shared across all layers)
+    if getattr(args, "global_bank", False) and model_config.ffn_type == "compositional":
+        model_config.primitive_config.bands = [
+            BandConfig(name="global", layers=list(range(model_config.n_layers)))
+        ]
+        logger.info(f"H9 global bank ENABLED: 1 band shared across all {model_config.n_layers} layers")
+
+    # H9: Power-law heterogeneous per-primitive ranks (e.g. '8x48,16x24,24x8')
+    if getattr(args, "primitive_ranks", None) and model_config.ffn_type == "compositional":
+        ranks: List[int] = []
+        for token in str(args.primitive_ranks).split(","):
+            tok = token.strip().lower()
+            if not tok:
+                continue
+            if "x" in tok:
+                cnt_s, r_s = tok.split("x", 1)
+                ranks.extend([int(r_s)] * int(cnt_s))
+            else:
+                ranks.append(int(tok))
+        if not ranks or any(r <= 0 for r in ranks):
+            raise ValueError(f"Invalid --primitive-ranks specification: {args.primitive_ranks!r}")
+        model_config.primitive_config.primitive_ranks = ranks
+        model_config.primitive_config.n_primitives = len(ranks)
+        logger.info(
+            f"H9 heterogeneous primitive_ranks ENABLED: P={len(ranks)}, total_rank={sum(ranks)}, "
+            f"spec={args.primitive_ranks}"
+        )
+
     # Override sequence length if specified
     if args.seq_len is not None:
         model_config.max_seq_len = args.seq_len
@@ -1580,7 +1609,10 @@ def train_v2(args: argparse.Namespace) -> None:
         # Schedules
         phase = get_phase(step, int(train_config.total_steps * phase1_frac), int(train_config.total_steps * phase2_frac))
         scaffold_alpha = get_scaffold_alpha(step, train_config.total_steps, phase1_frac, phase2_frac)
-        active_rank = get_active_rank(step, train_config.total_steps, rank_start, rank_mid, rank_final, phase1_frac, phase2_frac)
+        if is_compositional and model_config.primitive_config.primitive_ranks is not None:
+            active_rank = None
+        else:
+            active_rank = get_active_rank(step, train_config.total_steps, rank_start, rank_mid, rank_final, phase1_frac, phase2_frac)
         discrete_topk = bool(getattr(args, "discrete_topk_buckets", False))
         runtime_top_k = get_runtime_top_k(
             step,
@@ -2068,7 +2100,7 @@ def train_v2(args: argparse.Namespace) -> None:
 
                 log_dict.update({
                     "scaffold_alpha": scaffold_alpha,
-                    "active_rank": float(active_rank),
+                    "active_rank": float(active_rank) if active_rank is not None else -1.0,
                     "top_k": float(runtime_top_k if runtime_top_k is not None else router_n_experts),
                     "top_k_fc1": float(runtime_top_k_fc1 or n_primitives),
                     "top_k_fc2": float(runtime_top_k_fc2 or n_primitives),
@@ -2415,6 +2447,11 @@ def main() -> None:
                         help="Override transformer layer count (proportionally scales primitive bands)")
     parser.add_argument("--upcycle-from", type=str, default=None,
                         help="Path to smaller pretrained PILON checkpoint to upcycle into this model")
+    # H9: Global shared primitive bank + power-law heterogeneous ranks
+    parser.add_argument("--global-bank", action="store_true",
+                        help="Share one global primitive bank across all layers (H9)")
+    parser.add_argument("--primitive-ranks", type=str, default=None,
+                        help="Power-law per-primitive rank spec e.g. '8x48,16x24,24x8' (H9)")
 
     args = parser.parse_args()
     args.tf32 = not args.no_tf32

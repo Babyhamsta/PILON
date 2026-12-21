@@ -276,6 +276,7 @@ def build_pilon_muon_optimizer(
     param group names (`primitives`, `composition`, `base`).
     """
     prim_3d: List[nn.Parameter] = []
+    prim_2d: List[nn.Parameter] = []
     prim_1d: List[nn.Parameter] = []
     comp_params: List[nn.Parameter] = []
     hidden_2d: List[nn.Parameter] = []
@@ -285,6 +286,8 @@ def build_pilon_muon_optimizer(
         if "primitive_banks" in name:
             if param.ndim == 3:
                 prim_3d.append(param)
+            elif param.ndim == 2:
+                prim_2d.append(param)
             else:
                 prim_1d.append(param)
         elif "composition_weights" in name or "expert_compositions" in name:
@@ -312,6 +315,16 @@ def build_pilon_muon_optimizer(
             "name": "primitives",
             "optimizer_type": "muon_row_sparse",
             "grad_eps": 0.0,
+        })
+    if prim_2d:
+        param_groups.append({
+            "params": prim_2d,
+            "lr": muon_lr,
+            "lr_scale": muon_lr / max(1e-12, base_lr),
+            "weight_decay": primitive_weight_decay,
+            "momentum": muon_momentum,
+            "name": "primitives",
+            "optimizer_type": "muon_2d",
         })
     if prim_1d:
         param_groups.append({
