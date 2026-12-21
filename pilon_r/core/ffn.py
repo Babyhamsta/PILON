@@ -114,6 +114,8 @@ class CompositionalFFN(nn.Module):
         forward_fast_mode: str = "auto",
         forward_fast_min_topk: Optional[int] = None,
         use_subln: bool = False,
+        use_bias: bool = False,
+        linear_composition: bool = False,
     ):
         super().__init__()
         self.d_model = d_model
@@ -138,13 +140,21 @@ class CompositionalFFN(nn.Module):
         self._folded_fc1: Optional[Dict[str, Any]] = None
         self._folded_fc2: Optional[Dict[str, Any]] = None
 
+        self.linear_composition = bool(linear_composition)
+        self.use_bias = bool(use_bias)
+
         # Per-layer composition weights (owned by this module)
         self.composition_weights = LayerCompositionWeights(
             n_primitives=n_primitives,
             top_k=top_k,
             layer_idx=layer_idx,
-            temperature=temperature
+            temperature=temperature,
+            linear_composition=self.linear_composition,
         )
+
+        # Optional per-layer projection biases (H14 v2; folded into inference bias at 0 FLOPs)
+        self.fc1_bias: Optional[nn.Parameter] = nn.Parameter(torch.zeros(d_ff)) if self.use_bias else None
+        self.fc2_bias: Optional[nn.Parameter] = nn.Parameter(torch.zeros(d_model)) if self.use_bias else None
 
         self.dropout = nn.Dropout(dropout)
 
@@ -213,7 +223,8 @@ class CompositionalFFN(nn.Module):
                 k_fc1 = self.top_k_fc1
             k_fc1 = min(k_fc1, active_prims)
             if k_fc1 < active_prims:
-                _, indices = torch.topk(fc1_logits[:active_prims], k_fc1, sorted=False)
+                sel_fc1 = fc1_logits[:active_prims].abs() if self.linear_composition else fc1_logits[:active_prims]
+                _, indices = torch.topk(sel_fc1, k_fc1, sorted=False)
                 self._fc1_topk_cache["indices"] = indices
                 self._fc1_topk_cache["step"] = self.runtime_step
                 self._fc1_topk_cache["top_k"] = k_fc1
@@ -228,7 +239,8 @@ class CompositionalFFN(nn.Module):
                 k_fc2 = self.top_k_fc2
             k_fc2 = min(k_fc2, active_prims)
             if k_fc2 < active_prims:
-                _, indices = torch.topk(fc2_logits[:active_prims], k_fc2, sorted=False)
+                sel_fc2 = fc2_logits[:active_prims].abs() if self.linear_composition else fc2_logits[:active_prims]
+                _, indices = torch.topk(sel_fc2, k_fc2, sorted=False)
                 self._fc2_topk_cache["indices"] = indices
                 self._fc2_topk_cache["step"] = self.runtime_step
                 self._fc2_topk_cache["top_k"] = k_fc2
@@ -338,7 +350,8 @@ class CompositionalFFN(nn.Module):
         # Fallback: compute but don't save
         if active_primitives is not None and active_primitives < scores.numel():
             scores = scores[:active_primitives]
-        _, indices = torch.topk(scores, top_k, sorted=False)
+        sel_scores = scores.abs() if self.linear_composition else scores
+        _, indices = torch.topk(sel_scores, top_k, sorted=False)
         return indices
 
     def _get_cached_selected(
@@ -402,6 +415,7 @@ class CompositionalFFN(nn.Module):
             active_rank=active_rank,
             active_primitives=active_primitives,
             mode=mode,
+            signed_weights=self.linear_composition,
         )
         self._folded_fc2 = fc2_bank.compute_folded_weights(
             fc2_weights,
@@ -409,7 +423,12 @@ class CompositionalFFN(nn.Module):
             active_rank=active_rank,
             active_primitives=active_primitives,
             mode=mode,
+            signed_weights=self.linear_composition,
         )
+        if self.fc1_bias is not None:
+            self._folded_fc1["bias"] = (self._folded_fc1["bias"].float() + self.fc1_bias.detach().float()).to(dtype=self._folded_fc1["bias"].dtype).contiguous()
+        if self.fc2_bias is not None:
+            self._folded_fc2["bias"] = (self._folded_fc2["bias"].float() + self.fc2_bias.detach().float()).to(dtype=self._folded_fc2["bias"].dtype).contiguous()
         return True
 
     def unfold_for_inference(self) -> None:
@@ -439,7 +458,11 @@ class CompositionalFFN(nn.Module):
             x = (x_f32 * rms_inv).to(dtype=x.dtype) * f["input_norm_weight"].to(dtype=x.dtype)
             if f["activation_bits"] > 0:
                 x, _, _ = activation_quantize(x, f["activation_bits"])
-        if f["mode"] == "low_rank":
+        if f["mode"] == "low_rank_2bit" and x.shape[0] * x.shape[1] == 1:
+            from .ternary_kernel import ternary_gemv_2bit
+            u = ternary_gemv_2bit(x, f["A_packed"], f["A_scale"], f["A_k"])
+            return ternary_gemv_2bit(u, f["B_packed"], f["B_scale"], f["B_k"], bias=f["bias"].to(dtype=x.dtype))
+        if f["mode"] in ("low_rank", "low_rank_2bit"):
             u = F.linear(x, f["A_weight"].to(dtype=x.dtype))
             return F.linear(u, f["B_weight"].to(dtype=x.dtype), f["bias"].to(dtype=x.dtype))
         return F.linear(x, f["W_weight"].to(dtype=x.dtype), f["bias"].to(dtype=x.dtype))
@@ -544,6 +567,7 @@ class CompositionalFFN(nn.Module):
                 top_indices=fc1_indices,
                 active_primitives=active_primitives,
                 preselected=fc1_preselected,
+                signed_weights=self.linear_composition,
             )
         elif (
             self.use_fused_topk
@@ -558,6 +582,7 @@ class CompositionalFFN(nn.Module):
                 top_k=effective_n_primitives,
                 active_rank=active_rank,
                 active_primitives=active_primitives,
+                signed_weights=self.linear_composition,
             )
         elif _use_fast_path(effective_top_k_fc1, effective_n_primitives, force_uniform_fc1):
             h = fc1_bank.forward_fast(
@@ -575,6 +600,9 @@ class CompositionalFFN(nn.Module):
                 active_rank=active_rank,
                 active_primitives=active_primitives
             )
+
+        if self.fc1_bias is not None:
+            h = h + self.fc1_bias.to(dtype=h.dtype)
 
         # Activation
         h = self.activation(h)
@@ -616,6 +644,7 @@ class CompositionalFFN(nn.Module):
                 top_indices=fc2_indices,
                 active_primitives=active_primitives,
                 preselected=fc2_preselected,
+                signed_weights=self.linear_composition,
             )
         elif (
             self.use_fused_topk
@@ -630,6 +659,7 @@ class CompositionalFFN(nn.Module):
                 top_k=effective_n_primitives,
                 active_rank=active_rank,
                 active_primitives=active_primitives,
+                signed_weights=self.linear_composition,
             )
         elif _use_fast_path(effective_top_k_fc2, effective_n_primitives, force_uniform_fc2):
             out = fc2_bank.forward_fast(
@@ -648,6 +678,8 @@ class CompositionalFFN(nn.Module):
                 active_primitives=active_primitives
             )
 
+        if self.fc2_bias is not None:
+            out = out + self.fc2_bias.to(dtype=out.dtype)
         if self.subln is not None:
             out = self.subln(out)
         return out
@@ -1664,6 +1696,8 @@ def create_ffn(
     moe_config: Optional[Any] = None,  # MoEConfig from config.py
     use_subln: bool = False,
     composition_type: str = "static_per_layer",
+    use_bias: bool = False,
+    linear_composition: bool = False,
 ) -> nn.Module:
     """
     Factory function to create FFN layer.
@@ -1744,6 +1778,8 @@ def create_ffn(
                 forward_fast_mode=forward_fast_mode,
                 forward_fast_min_topk=forward_fast_min_topk,
                 use_subln=use_subln,
+                use_bias=use_bias,
+                linear_composition=linear_composition,
             )
     else:
         raise ValueError(f"Unknown ffn_type: {ffn_type}")

@@ -58,6 +58,7 @@ class MultiHeadAttention(nn.Module):
         max_seq_len: int = 512,
         pos_encoding: str = "learned",
         use_qk_norm: bool = False,
+        use_bias: bool = False,
     ):
         super().__init__()
         self.d_model = d_model
@@ -68,10 +69,10 @@ class MultiHeadAttention(nn.Module):
         self.use_qk_norm = use_qk_norm
 
         # QKV projections
-        self.q_proj = nn.Linear(d_model, n_heads * d_head, bias=False)
-        self.k_proj = nn.Linear(d_model, n_heads * d_head, bias=False)
-        self.v_proj = nn.Linear(d_model, n_heads * d_head, bias=False)
-        self.out_proj = nn.Linear(n_heads * d_head, d_model, bias=False)
+        self.q_proj = nn.Linear(d_model, n_heads * d_head, bias=use_bias)
+        self.k_proj = nn.Linear(d_model, n_heads * d_head, bias=use_bias)
+        self.v_proj = nn.Linear(d_model, n_heads * d_head, bias=use_bias)
+        self.out_proj = nn.Linear(n_heads * d_head, d_model, bias=use_bias)
 
         self.q_norm = RMSNorm(d_head) if use_qk_norm else None
         self.k_norm = RMSNorm(d_head) if use_qk_norm else None
@@ -364,6 +365,8 @@ class TransformerBlock(nn.Module):
         hybrid_config: Optional[Dict] = None,
         mod_capacity: float = 1.0,
         mod_layers: Optional[List[int]] = None,
+        use_bias: bool = False,
+        linear_composition: bool = False,
     ):
         super().__init__()
         self.layer_idx = layer_idx
@@ -400,6 +403,7 @@ class TransformerBlock(nn.Module):
             pos_encoding=pos_encoding,
             use_qk_norm=use_qk_norm,
             hybrid_config=hybrid_config,
+            use_bias=use_bias,
         )
 
         # FFN (compositional, MoE compositional, or standard)
@@ -421,6 +425,8 @@ class TransformerBlock(nn.Module):
             forward_fast_min_topk=forward_fast_min_topk,
             use_subln=use_subln,
             composition_type=composition_type,
+            use_bias=use_bias,
+            linear_composition=linear_composition,
         )
 
         self.dropout = nn.Dropout(dropout)
@@ -732,6 +738,12 @@ class PILONTransformer(nn.Module):
                 ),
                 mod_capacity=float(getattr(config, "mod_capacity", 1.0)),
                 mod_layers=getattr(config, "mod_layers", None),
+                use_bias=bool(getattr(config, "use_bias", False)),
+                linear_composition=(
+                    bool(getattr(config.primitive_config, "linear_composition", False))
+                    if config.ffn_type == "compositional"
+                    else False
+                ),
             )
             for i in range(config.n_layers)
         ])
@@ -1057,6 +1069,8 @@ class PILONTransformer(nn.Module):
         past_len_override: Optional[int] = None,
         return_logits: bool = True,
         return_hidden: bool = False,
+        skip_lm_head: bool = False,
+        return_layer_hiddens: bool = False,
     ) -> Dict[str, torch.Tensor]:
         """
         Forward pass.
@@ -1111,6 +1125,7 @@ class PILONTransformer(nn.Module):
         # Apply transformer blocks and collect aux_losses
         total_aux_loss = 0.0
         exit_confidences: List[torch.Tensor] = []
+        layer_hiddens: Optional[List[torch.Tensor]] = [] if return_layer_hiddens else None
         present_key_values = [] if use_cache else None
         for i, layer in enumerate(self.layers):
             past_kv = None
@@ -1121,6 +1136,8 @@ class PILONTransformer(nn.Module):
                 present_key_values.append(present_kv)
             else:
                 x = layer(x, attn_mask, past_len=past_len)
+            if layer_hiddens is not None:
+                layer_hiddens.append(x)
             total_aux_loss = total_aux_loss + layer.get_aux_loss()
             if self.training:
                 layer_exit_conf = layer.get_exit_confidence()
@@ -1131,7 +1148,9 @@ class PILONTransformer(nn.Module):
         h_final = self.final_norm(x)
 
         # LM head + optional loss (skip full logits materialization & contiguous copy when return_logits=False)
-        if labels is not None and not return_logits:
+        if skip_lm_head and labels is None:
+            output = {}
+        elif labels is not None and not return_logits:
             shift_x = h_final[:, :-1, :].reshape(-1, h_final.size(-1))
             shift_logits = self.lm_head(shift_x)
             shift_labels = labels[:, 1:].reshape(-1)
@@ -1145,8 +1164,10 @@ class PILONTransformer(nn.Module):
             logits = self.lm_head(h_final)
             output = {"logits": logits}
 
-        if return_hidden:
+        if return_hidden or skip_lm_head:
             output["hidden_states"] = h_final
+        if layer_hiddens is not None:
+            output["layer_hiddens"] = layer_hiddens
         if use_cache:
             output["past_key_values"] = present_key_values
         if self.training and exit_confidences:
@@ -1809,6 +1830,10 @@ class PILONTransformer(nn.Module):
         for layer in self.layers:
             if isinstance(layer.ffn, CompositionalFFN):
                 ffn_params += sum(p.numel() for p in layer.ffn.composition_weights.parameters())
+                if getattr(layer.ffn, "fc1_bias", None) is not None:
+                    ffn_params += layer.ffn.fc1_bias.numel()
+                if getattr(layer.ffn, "fc2_bias", None) is not None:
+                    ffn_params += layer.ffn.fc2_bias.numel()
                 if getattr(layer.ffn, "subln", None) is not None:
                     subln_params += sum(p.numel() for p in layer.ffn.subln.parameters())
             elif isinstance(layer.ffn, HyperCompositionalFFN):

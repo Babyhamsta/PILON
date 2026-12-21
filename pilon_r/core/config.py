@@ -101,6 +101,8 @@ class PrimitiveConfig:
     activation_bits: int = 8             # Activation quantization bitwidth (0 = disable)
     use_subln: bool = False              # SubLN normalization for ternary stability
     use_squared_relu: bool = False       # Squared ReLU activation (sparser, pairs with ternary)
+    # H14 v2: Unconstrained signed static composition weights (exact SVD/Ridge bank reuse)
+    linear_composition: bool = False
 
 
 @dataclass
@@ -155,6 +157,9 @@ class ModelConfig:
     # H13: Opt-in Mixture-of-Depths (MoD) FFN token skipping during training/prefill
     mod_capacity: float = 1.0
     mod_layers: Optional[List[int]] = None
+
+    # H14 v2: Optional Linear projection biases (folded into FFN bias at inference)
+    use_bias: bool = False
 
     def get_baseline_config(self) -> "ModelConfig":
         """Return a copy with standard FFN (and matching dense attention) for baseline comparison."""

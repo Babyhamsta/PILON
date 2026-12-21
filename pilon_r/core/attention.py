@@ -590,6 +590,7 @@ class GatedLinearRecurrence(nn.Module):
         max_seq_len: int = 512,
         pos_encoding: str = "learned",
         use_qk_norm: bool = False,
+        use_bias: bool = False,
     ):
         super().__init__()
         self.d_model = d_model
@@ -603,10 +604,10 @@ class GatedLinearRecurrence(nn.Module):
         self.rope = RotaryEmbedding(d_head, max_seq_len=max_seq_len) if pos_encoding == "rope" else None
 
         # Standard projections
-        self.q_proj = nn.Linear(d_model, self.hidden_dim, bias=False)
-        self.k_proj = nn.Linear(d_model, self.hidden_dim, bias=False)
-        self.v_proj = nn.Linear(d_model, self.hidden_dim, bias=False)
-        self.out_proj = nn.Linear(self.hidden_dim, d_model, bias=False)
+        self.q_proj = nn.Linear(d_model, self.hidden_dim, bias=use_bias)
+        self.k_proj = nn.Linear(d_model, self.hidden_dim, bias=use_bias)
+        self.v_proj = nn.Linear(d_model, self.hidden_dim, bias=use_bias)
+        self.out_proj = nn.Linear(self.hidden_dim, d_model, bias=use_bias)
 
         # Decay gate: d_model -> n_heads (one decay scalar per head)
         # Griffin-style log-space parameterization: log_decay = -softplus(w)
@@ -1125,6 +1126,7 @@ class HybridAttention(nn.Module):
         hybrid_config: Optional[Dict] = None,
         pos_encoding: str = "learned",
         use_qk_norm: bool = False,
+        use_bias: bool = False,
     ):
         super().__init__()
         self.layer_idx = layer_idx
@@ -1159,6 +1161,7 @@ class HybridAttention(nn.Module):
                 max_seq_len=max_seq_len,
                 pos_encoding=pos_encoding,
                 use_qk_norm=use_qk_norm,
+                use_bias=use_bias,
             )
         else:
             from pilon_r.core.model import MultiHeadAttention
@@ -1170,6 +1173,7 @@ class HybridAttention(nn.Module):
                 max_seq_len=max_seq_len,
                 pos_encoding=pos_encoding,
                 use_qk_norm=use_qk_norm,
+                use_bias=use_bias,
             )
 
     @staticmethod
@@ -1229,6 +1233,7 @@ def create_attention(
     bands: Optional[List[Dict]] = None,
     pos_encoding: str = "learned",
     use_qk_norm: bool = False,
+    use_bias: bool = False,
 ) -> nn.Module:
     """
     Factory function for attention modules.
@@ -1267,6 +1272,7 @@ def create_attention(
             max_seq_len=max_seq_len,
             pos_encoding=pos_encoding,
             use_qk_norm=use_qk_norm,
+            use_bias=use_bias,
         )
 
     elif attention_type == "compositional_mha":
@@ -1304,6 +1310,7 @@ def create_attention(
             max_seq_len=max_seq_len,
             pos_encoding=pos_encoding,
             use_qk_norm=use_qk_norm,
+            use_bias=use_bias,
         )
 
     elif attention_type == "compositional_recurrence":
@@ -1344,6 +1351,7 @@ def create_attention(
             hybrid_config=hybrid_config,
             pos_encoding=pos_encoding,
             use_qk_norm=use_qk_norm,
+            use_bias=use_bias,
         )
 
     else:

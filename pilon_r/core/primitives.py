@@ -466,6 +466,7 @@ class PrimitiveBank(nn.Module):
         top_indices: Optional[torch.Tensor] = None,
         active_primitives: Optional[int] = None,
         preselected: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        signed_weights: bool = False,
     ) -> torch.Tensor:
         """
         Sparse fused forward: build a single low-rank map from top-k primitives.
@@ -503,7 +504,10 @@ class PrimitiveBank(nn.Module):
         if full_bank_dense:
             top_k = active_n
             tw_f = weights.float()
-            top_weights = tw_f / (tw_f.sum().detach() + 1e-8) if active_n < self.n_primitives else tw_f
+            if signed_weights:
+                top_weights = tw_f
+            else:
+                top_weights = tw_f / (tw_f.sum().detach() + 1e-8) if active_n < self.n_primitives else tw_f
             if self.ternary:
                 if self._q_cache_valid and self._A_q_cache is not None:
                     A_sel = self._A_q_cache[:active_n]
@@ -521,21 +525,22 @@ class PrimitiveBank(nn.Module):
                 A_sel = A_sel[:, :, :active_rank]
                 B_sel = B_sel[:, :active_rank, :]
         else:
+            sel_scores = weights.abs() if signed_weights else weights
             if top_indices is None:
-                top_weights, top_indices = torch.topk(weights, top_k, sorted=False)
+                _, top_indices = torch.topk(sel_scores, top_k, sorted=False)
+                top_weights = weights.index_select(0, top_indices)
             else:
                 if active_primitives is not None and active_primitives < self.n_primitives:
                     if (top_indices >= active_n).any():
-                        top_weights, top_indices = torch.topk(weights, top_k, sorted=False)
+                        _, top_indices = torch.topk(sel_scores, top_k, sorted=False)
                         preselected = None
-                    else:
-                        top_weights = weights.index_select(0, top_indices)
+                    top_weights = weights.index_select(0, top_indices)
                 else:
                     top_weights = weights.index_select(0, top_indices)
             # Normalize weights in fp32 (detach denominator to preserve softmax
             # partition gradient to unselected logits and prevent fp16 underflow).
             tw_f = top_weights.float()
-            top_weights = tw_f / (tw_f.sum().detach() + 1e-8)
+            top_weights = tw_f if signed_weights else (tw_f / (tw_f.sum().detach() + 1e-8))
 
             # Gather top-k primitives (or reuse preselected factors when provided).
             if preselected is not None:
@@ -545,7 +550,7 @@ class PrimitiveBank(nn.Module):
                 top_k = int(A_sel.size(0))
                 if top_weights.numel() != top_k:
                     tw_sub = top_weights[:top_k]
-                    top_weights = tw_sub / (tw_sub.sum().detach() + 1e-8)
+                    top_weights = tw_sub if signed_weights else (tw_sub / (tw_sub.sum().detach() + 1e-8))
                 # Quantize preselected (can't use bank cache for these)
                 A_sel, B_sel, scale_A, scale_B = self._quantize_weights(A_sel, B_sel)
             else:
@@ -558,27 +563,21 @@ class PrimitiveBank(nn.Module):
 
         x, scale_x, Qb = self._quantize_input(x)
 
-        # Compute sqrt(weight) in fp32 so 1e-8 never underflows to 0 in fp16 (NaN grad).
-        sqrt_w = torch.sqrt(top_weights + 1e-8).to(dtype=A_sel.dtype)
-        A_sel = A_sel * sqrt_w[:, None, None]
-        B_sel = B_sel * sqrt_w[:, None, None]
-
-        # A_cat: (d_in, k*r), B_cat: (k*r, d_out)
+        # Zero-copy rank-space weighting on the tiny (T, k, r) tensor U:
+        # algebraically identical to scaling A_sel/B_sel while avoiding
+        # per-microbatch (k, d_in, r) and (k, r, d_out) allocations/copies.
         A_cat = A_sel.permute(1, 0, 2).contiguous().view(self.d_in, top_k * rank)
         B_cat = B_sel.contiguous().view(top_k * rank, self.d_out)
 
         batch, seq, _ = x.shape
         x_flat = x.reshape(-1, self.d_in)
 
-        # Two GEMMs with shared latent scale/bias.
-        # Scale bias by sqrt_w so U @ B_cat weights bias by w_i (matching reference paths).
         U = x_flat @ A_cat  # (T, k*r)
         if scale.dtype != U.dtype:
             scale = scale.to(dtype=U.dtype)
             bias = bias.to(dtype=U.dtype)
-        U = U.view(-1, top_k, rank)
-        U.mul_(scale)
-        U.add_(bias.view(1, 1, rank) * sqrt_w.to(dtype=U.dtype).view(1, top_k, 1))
+        w_rank = top_weights.to(dtype=U.dtype).view(1, top_k, 1)
+        U = (U.view(-1, top_k, rank) * scale + bias.view(1, 1, rank)) * w_rank
         U = U.view(-1, top_k * rank)
 
         out_flat = U @ B_cat  # (T, d_out)
@@ -686,6 +685,7 @@ class PrimitiveBank(nn.Module):
         active_rank: Optional[int] = None,
         active_primitives: Optional[int] = None,
         mode: str = "auto",
+        signed_weights: bool = False,
     ) -> Dict[str, object]:
         """
         Offline-fold a static primitive composition into contiguous low-rank
@@ -695,8 +695,8 @@ class PrimitiveBank(nn.Module):
         quantization when enabled) so inference runs plain `F.linear` calls with
         zero runtime topk/index_select/sqrt/latent-scale overhead.
         """
-        if mode not in ("auto", "low_rank", "dense"):
-            raise ValueError(f"Unknown fold mode: {mode}. Use 'auto', 'low_rank', or 'dense'.")
+        if mode not in ("auto", "low_rank", "low_rank_2bit", "dense"):
+            raise ValueError(f"Unknown fold mode: {mode}. Use 'auto', 'low_rank', 'low_rank_2bit', or 'dense'.")
 
         active_n = self.n_primitives
         if active_primitives is not None and active_primitives < self.n_primitives:
@@ -707,12 +707,16 @@ class PrimitiveBank(nn.Module):
             k = active_n
             top_indices = torch.arange(active_n, device=self.A.device, dtype=torch.long)
             tw_f = w_sub.float()
-            top_weights = tw_f / (tw_f.sum() + 1e-8) if active_n < self.n_primitives else tw_f
+            if signed_weights:
+                top_weights = tw_f
+            else:
+                top_weights = tw_f / (tw_f.sum() + 1e-8) if active_n < self.n_primitives else tw_f
         else:
             k = max(1, int(top_k))
-            top_weights, top_indices = torch.topk(w_sub, k, sorted=False)
-            tw_f = top_weights.float()
-            top_weights = tw_f / (tw_f.sum() + 1e-8)
+            sel_scores = w_sub.abs() if signed_weights else w_sub
+            _, top_indices = torch.topk(sel_scores, k, sorted=False)
+            tw_f = w_sub.index_select(0, top_indices).float()
+            top_weights = tw_f if signed_weights else (tw_f / (tw_f.sum() + 1e-8))
 
         A_sel = self.A.index_select(0, top_indices)
         B_sel = self.B.index_select(0, top_indices)
@@ -731,9 +735,16 @@ class PrimitiveBank(nn.Module):
             bias = self.latent_bias
 
         out_dtype = A_sel.dtype
-        sqrt_w = torch.sqrt(top_weights + 1e-8)  # (k,) fp32
-        A_scaled = A_sel.float() * sqrt_w[:, None, None] * scale.float()[None, None, :]
-        B_scaled = B_sel.float() * sqrt_w[:, None, None]
+        if signed_weights:
+            abs_sqrt = torch.sqrt(top_weights.abs() + 1e-8)
+            sgn = torch.where(top_weights >= 0, 1.0, -1.0)
+            A_scaled = A_sel.float() * abs_sqrt[:, None, None] * scale.float()[None, None, :]
+            B_scaled = B_sel.float() * (abs_sqrt * sgn)[:, None, None]
+            sqrt_w = abs_sqrt
+        else:
+            sqrt_w = torch.sqrt(top_weights + 1e-8)  # (k,) fp32
+            A_scaled = A_sel.float() * sqrt_w[:, None, None] * scale.float()[None, None, :]
+            B_scaled = B_sel.float() * sqrt_w[:, None, None]
 
         A_cat = A_scaled.permute(1, 0, 2).contiguous().view(self.d_in, k * rank)
         B_cat = B_scaled.contiguous().view(k * rank, self.d_out)
@@ -741,7 +752,7 @@ class PrimitiveBank(nn.Module):
         b_out = (b_scaled @ B_cat).squeeze(0)
 
         inner_dim = k * rank
-        use_low_rank = (mode == "low_rank") or (
+        use_low_rank = (mode in ("low_rank", "low_rank_2bit")) or (
             mode == "auto" and inner_dim * (self.d_in + self.d_out) < self.d_in * self.d_out
         )
 
@@ -757,8 +768,22 @@ class PrimitiveBank(nn.Module):
             "d_out": self.d_out,
         }
         if use_low_rank:
-            folded["A_weight"] = A_cat.t().to(dtype=out_dtype).detach().contiguous()
-            folded["B_weight"] = B_cat.t().to(dtype=out_dtype).detach().contiguous()
+            A_w = A_cat.t().to(dtype=out_dtype).detach().contiguous()
+            B_w = B_cat.t().to(dtype=out_dtype).detach().contiguous()
+            folded["A_weight"] = A_w
+            folded["B_weight"] = B_w
+            if mode == "low_rank_2bit" and self.ternary:
+                from .ternary_kernel import has_ternary_triton, pack_ternary_2bit
+                if has_ternary_triton():
+                    ap, asc, ak = pack_ternary_2bit(A_w)
+                    bp, bsc, bk = pack_ternary_2bit(B_w)
+                    folded["mode"] = "low_rank_2bit"
+                    folded["A_packed"] = ap
+                    folded["A_scale"] = asc
+                    folded["A_k"] = ak
+                    folded["B_packed"] = bp
+                    folded["B_scale"] = bsc
+                    folded["B_k"] = bk
         else:
             folded["W_weight"] = (A_cat @ B_cat).t().to(dtype=out_dtype).detach().contiguous()
         return folded
@@ -1197,13 +1222,15 @@ class LayerCompositionWeights(nn.Module):
         n_primitives: int,
         top_k: int,
         layer_idx: int,
-        temperature: float = 1.0
+        temperature: float = 1.0,
+        linear_composition: bool = False,
     ):
         super().__init__()
         self.n_primitives = n_primitives
         self.top_k = top_k
         self.layer_idx = layer_idx
         self.temperature = temperature
+        self.linear_composition = bool(linear_composition)
 
         # Learnable logits for fc1 and fc2
         # Initialize uniformly to start with diverse usage
@@ -1215,11 +1242,15 @@ class LayerCompositionWeights(nn.Module):
         nn.init.normal_(self.fc2_logits, mean=0, std=0.01)
 
     def get_fc1_weights(self) -> torch.Tensor:
-        """Get softmax weights for fc1 composition."""
+        """Get composition weights for fc1 (raw signed if linear_composition else softmax)."""
+        if self.linear_composition:
+            return self.fc1_logits
         return F.softmax(self.fc1_logits / self.temperature, dim=0)
 
     def get_fc2_weights(self) -> torch.Tensor:
-        """Get softmax weights for fc2 composition."""
+        """Get composition weights for fc2 (raw signed if linear_composition else softmax)."""
+        if self.linear_composition:
+            return self.fc2_logits
         return F.softmax(self.fc2_logits / self.temperature, dim=0)
 
     def get_fc1_logits(self) -> torch.Tensor:
