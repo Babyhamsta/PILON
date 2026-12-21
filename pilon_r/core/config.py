@@ -149,6 +149,10 @@ class ModelConfig:
     mtp_loss_weight: float = 0.3
     mtp_top_k: int = 4
 
+    # H8: Recipe-looped adaptive FFN depth (reuse shared bank with distinct per-tick recipes)
+    ffn_loop_ticks: int = 1
+    ffn_loop_adaptive: bool = False
+
     def get_baseline_config(self) -> "ModelConfig":
         """Return a copy with standard FFN (and matching dense attention) for baseline comparison."""
         import copy

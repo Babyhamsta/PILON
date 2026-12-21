@@ -311,11 +311,12 @@ def apply_runtime_overrides(model: PILONTransformer, active_rank: int, runtime_t
         return int(max(1, min(n_experts, requested)))
 
     for layer in model.layers:
-        ffn = layer.ffn
-        if hasattr(ffn, "active_rank"):
-            ffn.active_rank = active_rank
-        if hasattr(ffn, "runtime_top_k"):
-            ffn.runtime_top_k = _resolve_runtime_k(ffn, runtime_top_k)
+        ffns = [layer.ffn] + list(getattr(layer, "ffn_extra_ticks", None) or ())
+        for ffn in ffns:
+            if hasattr(ffn, "active_rank"):
+                ffn.active_rank = active_rank
+            if hasattr(ffn, "runtime_top_k"):
+                ffn.runtime_top_k = _resolve_runtime_k(ffn, runtime_top_k)
 
 
 def apply_runtime_overrides_extended(
@@ -343,19 +344,20 @@ def apply_runtime_overrides_extended(
         return int(max(1, min(n_experts, requested)))
 
     for layer in model.layers:
-        ffn = layer.ffn
-        if hasattr(ffn, "active_rank"):
-            ffn.active_rank = active_rank
-        if hasattr(ffn, "runtime_top_k"):
-            ffn.runtime_top_k = _resolve_runtime_k(ffn, runtime_top_k)
-        if hasattr(ffn, "runtime_top_k_fc1"):
-            ffn.runtime_top_k_fc1 = runtime_top_k_fc1
-        if hasattr(ffn, "runtime_top_k_fc2"):
-            ffn.runtime_top_k_fc2 = runtime_top_k_fc2
-        if hasattr(ffn, "active_primitives"):
-            ffn.active_primitives = active_primitives
-        if hasattr(ffn, "runtime_uniform_topk"):
-            ffn.runtime_uniform_topk = uniform_topk
+        ffns = [layer.ffn] + list(getattr(layer, "ffn_extra_ticks", None) or ())
+        for ffn in ffns:
+            if hasattr(ffn, "active_rank"):
+                ffn.active_rank = active_rank
+            if hasattr(ffn, "runtime_top_k"):
+                ffn.runtime_top_k = _resolve_runtime_k(ffn, runtime_top_k)
+            if hasattr(ffn, "runtime_top_k_fc1"):
+                ffn.runtime_top_k_fc1 = runtime_top_k_fc1
+            if hasattr(ffn, "runtime_top_k_fc2"):
+                ffn.runtime_top_k_fc2 = runtime_top_k_fc2
+            if hasattr(ffn, "active_primitives"):
+                ffn.active_primitives = active_primitives
+            if hasattr(ffn, "runtime_uniform_topk"):
+                ffn.runtime_uniform_topk = uniform_topk
 
 
 def apply_runtime_step_and_cache(
@@ -1172,6 +1174,15 @@ def train_v2(args: argparse.Namespace) -> None:
                 raise ValueError(f"--hybrid-mha-layers index {idx} out of range [0, {model_config.n_layers - 1}]")
         model_config.hybrid_mha_layers = mha_layers
         logger.info(f"H12 hybrid MHA layers: {mha_layers} (remaining layers use GLA)")
+
+    # H8: Recipe-looped adaptive FFN depth
+    if getattr(args, "ffn_loop_ticks", 1) > 1:
+        model_config.ffn_loop_ticks = int(args.ffn_loop_ticks)
+        model_config.ffn_loop_adaptive = bool(getattr(args, "ffn_loop_adaptive", False))
+        logger.info(
+            f"H8 recipe-looped FFN depth ENABLED: ticks={model_config.ffn_loop_ticks}, "
+            f"adaptive={model_config.ffn_loop_adaptive}"
+        )
 
     # Override sequence length if specified
     if args.seq_len is not None:
@@ -2464,6 +2475,11 @@ def main() -> None:
     # H12: Hybrid GLA + global RoPE MHA layers
     parser.add_argument("--hybrid-mha-layers", type=str, default=None,
                         help="Comma-separated layer indices using global RoPE MHA when --attention-type hybrid (H12)")
+    # H8: Recipe-looped adaptive FFN depth
+    parser.add_argument("--ffn-loop-ticks", type=int, default=1,
+                        help="Number of recipe-looped FFN ticks sharing the same bank per block (H8)")
+    parser.add_argument("--ffn-loop-adaptive", action="store_true",
+                        help="Enable per-token sigmoid refinement gate on extra looped FFN ticks (H8)")
 
     args = parser.parse_args()
     args.tf32 = not args.no_tf32

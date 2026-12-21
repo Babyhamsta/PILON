@@ -362,6 +362,9 @@ class TransformerBlock(nn.Module):
         pos_encoding: str = "learned",
         use_qk_norm: bool = False,
         hybrid_config: Optional[Dict] = None,
+        # H8: Recipe-looped FFN depth
+        ffn_loop_ticks: int = 1,
+        ffn_loop_adaptive: bool = False,
     ):
         super().__init__()
         self.layer_idx = layer_idx
@@ -422,6 +425,50 @@ class TransformerBlock(nn.Module):
         )
 
         self.dropout = nn.Dropout(dropout)
+
+        # H8: Optional extra recipe-looped FFN ticks sharing the same primitive bank
+        self.ffn_loop_ticks = max(1, int(ffn_loop_ticks))
+        self.ffn_loop_adaptive = bool(ffn_loop_adaptive)
+        self.ffn_extra_norms: Optional[nn.ModuleList] = None
+        self.ffn_extra_ticks: Optional[nn.ModuleList] = None
+        self.ffn_loop_gates: Optional[nn.ModuleList] = None
+        self.ffn_loop_scales: Optional[nn.Parameter] = None
+        if self.ffn_loop_ticks > 1:
+            n_extra = self.ffn_loop_ticks - 1
+            norm_cls = RMSNorm if norm_type == "rmsnorm" else nn.LayerNorm
+            self.ffn_extra_norms = nn.ModuleList([norm_cls(d_model) for _ in range(n_extra)])
+            self.ffn_extra_ticks = nn.ModuleList([
+                create_ffn(
+                    ffn_type=ffn_type,
+                    d_model=d_model,
+                    d_ff=d_ff,
+                    layer_idx=layer_idx,
+                    dropout=dropout,
+                    activation=activation,
+                    primitive_banks=primitive_banks,
+                    n_primitives=n_primitives,
+                    top_k=top_k,
+                    top_k_fc1=top_k_fc1,
+                    top_k_fc2=top_k_fc2,
+                    moe_config=moe_config,
+                    temperature=temperature,
+                    forward_fast_mode=forward_fast_mode,
+                    forward_fast_min_topk=forward_fast_min_topk,
+                    use_subln=use_subln,
+                    composition_type=composition_type,
+                )
+                for _ in range(n_extra)
+            ])
+            if self.ffn_loop_adaptive:
+                gates = nn.ModuleList([nn.Linear(d_model, 1, bias=True) for _ in range(n_extra)])
+                for g in gates:
+                    nn.init.normal_(g.weight, mean=0.0, std=0.02)
+                    nn.init.zeros_(g.bias)
+                self.ffn_loop_gates = gates
+            else:
+                self.ffn_loop_scales = nn.Parameter(
+                    torch.full((n_extra,), 1.0 / float(self.ffn_loop_ticks))
+                )
 
         # Early exit gate (Phase B.5c)
         self.exit_gate = ExitGate(d_model) if enable_early_exit else None
@@ -545,6 +592,22 @@ class TransformerBlock(nn.Module):
                     self._last_aux_loss = 0.0
 
         x = x + self.dropout(h)
+
+        # H8: Recipe-looped extra FFN ticks over the same shared primitive bank
+        if self.ffn_extra_ticks is not None:
+            for t_idx in range(len(self.ffn_extra_ticks)):
+                tick_in = self.ffn_extra_norms[t_idx](x)
+                tick_res = self.ffn_extra_ticks[t_idx](tick_in)
+                if isinstance(tick_res, dict):
+                    tick_out = tick_res["output"]
+                    self._last_aux_loss = self._last_aux_loss + tick_res.get("aux_loss", 0.0)
+                else:
+                    tick_out = tick_res
+                if self.ffn_loop_gates is not None:
+                    gate = torch.sigmoid(self.ffn_loop_gates[t_idx](x))
+                    x = x + self.dropout(gate * tick_out)
+                else:
+                    x = x + self.dropout(self.ffn_loop_scales[t_idx] * tick_out)
 
         if use_cache:
             return x, present_kv
@@ -702,6 +765,8 @@ class PILONTransformer(nn.Module):
                     if getattr(config, "hybrid_mha_layers", None) is not None
                     else None
                 ),
+                ffn_loop_ticks=int(getattr(config, "ffn_loop_ticks", 1)),
+                ffn_loop_adaptive=bool(getattr(config, "ffn_loop_adaptive", False)),
             )
             for i in range(config.n_layers)
         ])
@@ -865,6 +930,14 @@ class PILONTransformer(nn.Module):
                     h = h + attn_out
                     ffn_res = layer.ffn(layer.norm2(h))
                     h = h + (ffn_res["output"] if isinstance(ffn_res, dict) else ffn_res)
+                    if layer.ffn_extra_ticks is not None:
+                        for t_idx in range(len(layer.ffn_extra_ticks)):
+                            t_res = layer.ffn_extra_ticks[t_idx](layer.ffn_extra_norms[t_idx](h))
+                            t_out = t_res["output"] if isinstance(t_res, dict) else t_res
+                            if layer.ffn_loop_gates is not None:
+                                h = h + torch.sigmoid(layer.ffn_loop_gates[t_idx](h)) * t_out
+                            else:
+                                h = h + layer.ffn_loop_scales[t_idx] * t_out
                 h = self.final_norm(h)
                 return self.lm_head(h)[:, 0, :]
 
@@ -949,6 +1022,14 @@ class PILONTransformer(nn.Module):
                     h = h + attn_out
                     ffn_res = layer.ffn(layer.norm2(h))
                     h = h + (ffn_res["output"] if isinstance(ffn_res, dict) else ffn_res)
+                    if layer.ffn_extra_ticks is not None:
+                        for t_idx in range(len(layer.ffn_extra_ticks)):
+                            t_res = layer.ffn_extra_ticks[t_idx](layer.ffn_extra_norms[t_idx](h))
+                            t_out = t_res["output"] if isinstance(t_res, dict) else t_res
+                            if layer.ffn_loop_gates is not None:
+                                h = h + torch.sigmoid(layer.ffn_loop_gates[t_idx](h)) * t_out
+                            else:
+                                h = h + layer.ffn_loop_scales[t_idx] * t_out
                 h_final = self.final_norm(h)
                 logits = self.lm_head(h_final)
                 return logits, h_final
@@ -1735,6 +1816,10 @@ class PILONTransformer(nn.Module):
             if hasattr(layer.ffn, "fold_for_inference"):
                 if layer.ffn.fold_for_inference(mode=mode):
                     n_folded += 1
+            if getattr(layer, "ffn_extra_ticks", None) is not None:
+                for tick_ffn in layer.ffn_extra_ticks:
+                    if hasattr(tick_ffn, "fold_for_inference"):
+                        tick_ffn.fold_for_inference(mode=mode)
         if self.mtp_heads is not None:
             for head in self.mtp_heads:
                 head.fold_for_inference(mode=mode)
@@ -1746,6 +1831,10 @@ class PILONTransformer(nn.Module):
         for layer in self.layers:
             if hasattr(layer.ffn, "unfold_for_inference"):
                 layer.ffn.unfold_for_inference()
+            if getattr(layer, "ffn_extra_ticks", None) is not None:
+                for tick_ffn in layer.ffn_extra_ticks:
+                    if hasattr(tick_ffn, "unfold_for_inference"):
+                        tick_ffn.unfold_for_inference()
         if self.mtp_heads is not None:
             for head in self.mtp_heads:
                 head.unfold_for_inference()
@@ -1781,6 +1870,29 @@ class PILONTransformer(nn.Module):
                     subln_params += sum(p.numel() for p in layer.ffn.subln.parameters())
             else:
                 ffn_params += sum(p.numel() for p in layer.ffn.parameters())
+            if getattr(layer, "ffn_extra_ticks", None) is not None:
+                for tick_ffn in layer.ffn_extra_ticks:
+                    if isinstance(tick_ffn, CompositionalFFN):
+                        ffn_params += sum(p.numel() for p in tick_ffn.composition_weights.parameters())
+                        if getattr(tick_ffn, "subln", None) is not None:
+                            subln_params += sum(p.numel() for p in tick_ffn.subln.parameters())
+                    elif isinstance(tick_ffn, HyperCompositionalFFN):
+                        ffn_params += sum(p.numel() for p in tick_ffn.gate_proj.parameters())
+                        if getattr(tick_ffn, "subln", None) is not None:
+                            subln_params += sum(p.numel() for p in tick_ffn.subln.parameters())
+                    elif isinstance(tick_ffn, MoECompositionalFFN):
+                        router_params += sum(p.numel() for p in tick_ffn.router.parameters())
+                        expert_params += sum(p.numel() for p in tick_ffn.expert_compositions.parameters())
+                        if getattr(tick_ffn, "subln", None) is not None:
+                            subln_params += sum(p.numel() for p in tick_ffn.subln.parameters())
+                    else:
+                        ffn_params += sum(p.numel() for p in tick_ffn.parameters())
+                if getattr(layer, "ffn_extra_norms", None) is not None:
+                    subln_params += sum(p.numel() for p in layer.ffn_extra_norms.parameters())
+                if getattr(layer, "ffn_loop_gates", None) is not None:
+                    ffn_params += sum(p.numel() for p in layer.ffn_loop_gates.parameters())
+                if getattr(layer, "ffn_loop_scales", None) is not None:
+                    ffn_params += layer.ffn_loop_scales.numel()
             if getattr(layer, "exit_gate", None) is not None:
                 exit_gate_params += sum(p.numel() for p in layer.exit_gate.parameters())
 
