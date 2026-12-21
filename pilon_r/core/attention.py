@@ -1132,12 +1132,16 @@ class HybridAttention(nn.Module):
         # Determine which band this layer belongs to
         band_name = self._resolve_band(layer_idx, n_layers, bands)
 
-        # Determine attention type for this band
+        # Determine attention type for this layer
         config = hybrid_config or {}
+        mha_layers = config.get("mha_layers")
         band_types = config.get("band_attention_types", {})
         default_policy = config.get("default_policy", "recurrence_early_mha_late")
 
-        if band_name in band_types:
+        if mha_layers is not None:
+            # H12: Explicit layer-index selection (works with both 3-band and --global-bank)
+            attn_type = "mha" if layer_idx in mha_layers else "recurrence"
+        elif band_name in band_types:
             attn_type = band_types[band_name]
         elif default_policy == "recurrence_early_mha_late":
             # Last band gets MHA, everything else gets recurrence
@@ -1194,7 +1198,7 @@ class HybridAttention(nn.Module):
         attention_mask: Optional[torch.Tensor] = None,
         past_kv=None,
         use_cache: bool = False,
-        past_len: int = 0,
+        past_len: Union[int, torch.Tensor] = 0,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, object]]:
         if isinstance(self.inner, GatedLinearRecurrence):
             return self.inner(x, attention_mask=attention_mask, past_kv=past_kv, use_cache=use_cache, past_len=past_len)

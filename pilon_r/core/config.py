@@ -119,6 +119,8 @@ class ModelConfig:
     # Attention
     attention_type: str = "gated_recurrence"  # "standard_mha", "compositional_mha",
                                               # "gated_recurrence", "compositional_recurrence", "hybrid"
+    # H12: Optional explicit layer indices using global RoPE MHA when attention_type == "hybrid"
+    hybrid_mha_layers: Optional[List[int]] = None
     pos_encoding: str = "learned"  # "learned" or "rope"
     use_qk_norm: bool = False
     dropout: float = 0.1
