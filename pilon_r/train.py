@@ -1164,6 +1164,15 @@ def train_v2(args: argparse.Namespace) -> None:
             f"spec={args.primitive_ranks}"
         )
 
+    # H12: Explicit global RoPE MHA layers when attention_type == "hybrid"
+    if getattr(args, "hybrid_mha_layers", None):
+        mha_layers = [int(s.strip()) for s in str(args.hybrid_mha_layers).split(",") if s.strip()]
+        for idx in mha_layers:
+            if idx < 0 or idx >= model_config.n_layers:
+                raise ValueError(f"--hybrid-mha-layers index {idx} out of range [0, {model_config.n_layers - 1}]")
+        model_config.hybrid_mha_layers = mha_layers
+        logger.info(f"H12 hybrid MHA layers: {mha_layers} (remaining layers use GLA)")
+
     # Override sequence length if specified
     if args.seq_len is not None:
         model_config.max_seq_len = args.seq_len
@@ -2452,6 +2461,9 @@ def main() -> None:
                         help="Share one global primitive bank across all layers (H9)")
     parser.add_argument("--primitive-ranks", type=str, default=None,
                         help="Power-law per-primitive rank spec e.g. '8x48,16x24,24x8' (H9)")
+    # H12: Hybrid GLA + global RoPE MHA layers
+    parser.add_argument("--hybrid-mha-layers", type=str, default=None,
+                        help="Comma-separated layer indices using global RoPE MHA when --attention-type hybrid (H12)")
 
     args = parser.parse_args()
     args.tf32 = not args.no_tf32

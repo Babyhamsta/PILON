@@ -229,6 +229,39 @@ class MultiHeadAttention(nn.Module):
             return out, present
         return out
 
+    def forward_decode_static(
+        self,
+        x: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        pos_buf: torch.Tensor,
+        k_positions: torch.Tensor,
+    ) -> torch.Tensor:
+        """Pure-PyTorch T=1 MHA decode using static KV cache buffers (CUDA-Graph safe)."""
+        batch_size, seq_len, _ = x.shape
+        q = self.q_proj(x).view(batch_size, seq_len, self.n_heads, self.d_head).transpose(1, 2)
+        k = self.k_proj(x).view(batch_size, seq_len, self.n_heads, self.d_head).transpose(1, 2)
+        v = self.v_proj(x).view(batch_size, seq_len, self.n_heads, self.d_head).transpose(1, 2)
+        if self.q_norm is not None:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+        if self.rope is not None:
+            q, k = self.rope.apply(q, k, offset=pos_buf, seq_dim=2)
+        k_cache.index_copy_(2, pos_buf, k.to(dtype=k_cache.dtype))
+        v_cache.index_copy_(2, pos_buf, v.to(dtype=v_cache.dtype))
+        min_val = torch.finfo(q.dtype).min
+        attn_mask = (k_positions > pos_buf).to(dtype=q.dtype).view(1, 1, 1, -1) * min_val
+        out = F.scaled_dot_product_attention(
+            q,
+            k_cache.to(dtype=q.dtype),
+            v_cache.to(dtype=q.dtype),
+            attn_mask=attn_mask,
+            dropout_p=0.0,
+            is_causal=False,
+        )
+        out = out.transpose(1, 2).contiguous().view(batch_size, seq_len, -1)
+        return self.out_proj(out)
+
 
 class CompositionMTPHead(nn.Module):
     """Lightweight composition-only Multi-Token Prediction head (H4).
@@ -328,6 +361,7 @@ class TransformerBlock(nn.Module):
         bands: Optional[List[Dict]] = None,
         pos_encoding: str = "learned",
         use_qk_norm: bool = False,
+        hybrid_config: Optional[Dict] = None,
     ):
         super().__init__()
         self.layer_idx = layer_idx
@@ -363,6 +397,7 @@ class TransformerBlock(nn.Module):
             bands=bands,
             pos_encoding=pos_encoding,
             use_qk_norm=use_qk_norm,
+            hybrid_config=hybrid_config,
         )
 
         # FFN (compositional, MoE compositional, or standard)
@@ -662,6 +697,11 @@ class PILONTransformer(nn.Module):
                 bands=attn_bands,
                 pos_encoding=config.pos_encoding,
                 use_qk_norm=config.use_qk_norm,
+                hybrid_config=(
+                    {"mha_layers": list(config.hybrid_mha_layers)}
+                    if getattr(config, "hybrid_mha_layers", None) is not None
+                    else None
+                ),
             )
             for i in range(config.n_layers)
         ])
@@ -719,6 +759,10 @@ class PILONTransformer(nn.Module):
             self.clear_cuda_graph_cache()
         return super().train(mode)
 
+    @staticmethod
+    def _unwrap_attn(attn: nn.Module) -> nn.Module:
+        return attn.inner if isinstance(attn, HybridAttention) else attn
+
     def _can_use_cuda_graph_decode(
         self,
         device: torch.device,
@@ -729,7 +773,8 @@ class PILONTransformer(nn.Module):
         if len(self.layers) == 0:
             return False
         for layer in self.layers:
-            if not isinstance(layer.attention, GatedLinearRecurrence):
+            inner = self._unwrap_attn(layer.attention)
+            if not isinstance(inner, (GatedLinearRecurrence, MultiHeadAttention)):
                 return False
             if isinstance(layer.ffn, MoECompositionalFFN) and getattr(layer.ffn, "dispatch_mode", "legacy") != "recipe_merge":
                 return False
@@ -738,7 +783,8 @@ class PILONTransformer(nn.Module):
     def _ensure_rope_caches(self, min_len: int, device: torch.device) -> int:
         max_len = int(min_len)
         for layer in self.layers:
-            rope = getattr(layer.attention, "rope", None)
+            inner = self._unwrap_attn(layer.attention)
+            rope = getattr(inner, "rope", None)
             if rope is not None:
                 rope.ensure_cache(max_len, device)
                 max_len = max(max_len, int(rope.cos_cached.size(0)))
@@ -758,17 +804,36 @@ class PILONTransformer(nn.Module):
             return cached
 
         rope_len = self._ensure_rope_caches(target_rope_len, device)
-        first_attn = self.layers[0].attention
+        kv_dtype = amp_dtype if amp_dtype is not None else torch.float32
         tok_buf = torch.zeros((batch_size, 1), dtype=torch.long, device=device)
         pos_buf = torch.zeros((1,), dtype=torch.long, device=device)
-        states_buf = [
-            torch.zeros(
-                (batch_size, layer.attention.n_heads, layer.attention.d_head, layer.attention.d_head),
-                dtype=torch.float32,
-                device=device,
-            )
-            for layer in self.layers
-        ]
+        k_positions = torch.arange(rope_len, dtype=torch.long, device=device)
+        states_buf: List[Any] = []
+        is_mha_layer: List[bool] = []
+        for layer in self.layers:
+            inner = self._unwrap_attn(layer.attention)
+            if isinstance(inner, GatedLinearRecurrence):
+                states_buf.append(
+                    torch.zeros(
+                        (batch_size, inner.n_heads, inner.d_head, inner.d_head),
+                        dtype=torch.float32,
+                        device=device,
+                    )
+                )
+                is_mha_layer.append(False)
+            else:
+                k_buf = torch.zeros(
+                    (batch_size, inner.n_heads, rope_len, inner.d_head),
+                    dtype=kv_dtype,
+                    device=device,
+                )
+                v_buf = torch.zeros(
+                    (batch_size, inner.n_heads, rope_len, inner.d_head),
+                    dtype=kv_dtype,
+                    device=device,
+                )
+                states_buf.append((k_buf, v_buf))
+                is_mha_layer.append(True)
 
         from contextlib import nullcontext
         autocast_ctx = (
@@ -783,13 +848,20 @@ class PILONTransformer(nn.Module):
                 if self.position_embedding is not None:
                     h = h + self.position_embedding(pos_buf).unsqueeze(0)
                 for i, layer in enumerate(self.layers):
-                    attn_out, new_state = layer.attention(
-                        layer.norm1(h),
-                        past_kv=states_buf[i],
-                        use_cache=True,
-                        past_len=pos_buf,
-                    )
-                    states_buf[i].copy_(new_state)
+                    inner = self._unwrap_attn(layer.attention)
+                    if is_mha_layer[i]:
+                        k_buf, v_buf = states_buf[i]
+                        attn_out = inner.forward_decode_static(
+                            layer.norm1(h), k_buf, v_buf, pos_buf, k_positions
+                        )
+                    else:
+                        attn_out, new_state = inner(
+                            layer.norm1(h),
+                            past_kv=states_buf[i],
+                            use_cache=True,
+                            past_len=pos_buf,
+                        )
+                        states_buf[i].copy_(new_state)
                     h = h + attn_out
                     ffn_res = layer.ffn(layer.norm2(h))
                     h = h + (ffn_res["output"] if isinstance(ffn_res, dict) else ffn_res)
@@ -797,12 +869,10 @@ class PILONTransformer(nn.Module):
                 return self.lm_head(h)[:, 0, :]
 
         with torch.no_grad(), torch.autocast("cuda", enabled=False):
-            s = torch.cuda.Stream(device=device)
-            s.wait_stream(torch.cuda.current_stream(device))
-            with torch.cuda.stream(s):
-                for _ in range(3):
-                    logits_buf = _step_fn()
-            torch.cuda.current_stream(device).wait_stream(s)
+            torch.cuda.synchronize(device)
+            for _ in range(3):
+                logits_buf = _step_fn()
+            torch.cuda.synchronize(device)
 
             g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g):
@@ -813,7 +883,9 @@ class PILONTransformer(nn.Module):
             "graph": g,
             "tok_buf": tok_buf,
             "pos_buf": pos_buf,
+            "k_positions": k_positions,
             "states_buf": states_buf,
+            "is_mha_layer": is_mha_layer,
             "logits_buf": logits_buf,
             "rope_len": rope_len,
         }
@@ -886,12 +958,10 @@ class PILONTransformer(nn.Module):
         draft_toks_buf = None
 
         with torch.no_grad(), torch.autocast("cuda", enabled=False):
-            s = torch.cuda.Stream(device=device)
-            s.wait_stream(torch.cuda.current_stream(device))
-            with torch.cuda.stream(s):
-                for _ in range(3):
-                    logits_buf, hidden_buf = _verify_fn()
-            torch.cuda.current_stream(device).wait_stream(s)
+            torch.cuda.synchronize(device)
+            for _ in range(3):
+                logits_buf, hidden_buf = _verify_fn()
+            torch.cuda.synchronize(device)
 
             g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g):
@@ -914,12 +984,9 @@ class PILONTransformer(nn.Module):
                             toks.append(self.lm_head(h_m[:, -1, :]).argmax(dim=-1, keepdim=True))
                         return torch.cat(toks, dim=1)
 
-                s2 = torch.cuda.Stream(device=device)
-                s2.wait_stream(torch.cuda.current_stream(device))
-                with torch.cuda.stream(s2):
-                    for _ in range(3):
-                        draft_toks_buf = _draft_fn()
-                torch.cuda.current_stream(device).wait_stream(s2)
+                for _ in range(3):
+                    draft_toks_buf = _draft_fn()
+                torch.cuda.synchronize(device)
 
                 draft_graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(draft_graph):
@@ -1205,7 +1272,13 @@ class PILONTransformer(nn.Module):
 
                 if cg is not None:
                     for i, st in enumerate(past_kv):
-                        cg["states_buf"][i].copy_(st.to(dtype=torch.float32))
+                        if cg["is_mha_layer"][i]:
+                            pk, pv = st
+                            k_buf, v_buf = cg["states_buf"][i]
+                            k_buf[:, :, :start_pos, :].copy_(pk.to(dtype=k_buf.dtype))
+                            v_buf[:, :, :start_pos, :].copy_(pv.to(dtype=v_buf.dtype))
+                        else:
+                            cg["states_buf"][i].copy_(st.to(dtype=torch.float32))
                     pos_range = torch.arange(start_pos, start_pos + max_new_tokens - 1, device=device, dtype=torch.long)
                     need_clone = (top_k is not None) or (top_p is not None)
                     for step_i in range(max_new_tokens - 1):
@@ -1346,6 +1419,7 @@ class PILONTransformer(nn.Module):
             and m_draft > 0
             and max_new_tokens > 0
             and self._can_use_cuda_graph_decode(device, None)
+            and all(isinstance(layer.attention, GatedLinearRecurrence) for layer in self.layers)
             and (
                 self.position_embedding is None
                 or input_ids.size(1) + max_new_tokens + m_draft <= self.config.max_seq_len

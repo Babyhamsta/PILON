@@ -253,8 +253,20 @@
 
 ### H12: Hybrid 7:1 GLA + Global RoPE Attention
 - **Branch:** `exp/h12-hybrid-gla-mha`
-- **Status:** `TODO`
-- **Idea:** Keep 7/8 layers as O(1)-state GLA and make 1/8 global RoPE MHA for exact long-range associative recall (targeting the LAMBADA PPL gap while keeping KV cache 8x smaller than dense).
+- **Status:** `DONE (BIG WIN — Opt-In Merged)`
+- **Why Dense Can't Do This:** Pure-GLA keeps O(1) KV state but struggles with exact long-range associative recall (LAMBADA). Replacing just 1 of 8 layers (`layer 5`) with global RoPE MHA (`--attention-type hybrid --hybrid-mha-layers 5`) preserves an **8x smaller KV cache** than dense while giving the trunk one sharp global lookup layer — and static-KV CUDA-Graph decode runs at **zero speed penalty**!
+- **Verification:** `verify_h12.py` **`3/3 PASS`** (`mha=[5], gla=7, total=958,030`, `0` graph breaks for `static_per_layer` & `hyper_gate`, `3x fp32 diff=0, 3x bf16 clean` hybrid static-KV CG decode), `verify_fixes.py` `17/17 PASS`, `verify_optimizations.py` `7/7 PASS`, `verify_h10.py` `5/5 PASS`.
+- **Experiment Log (50M tokens, `1,525` steps, `seed=42`, `data/fineweb-edu-bin`, `--no-phase-lr-decay`, `bf16`, RTX 4070):**
+  | Run | Params | Wall Clock | Steady tok/s | Peak VRAM | Step 500 | Step 1,000 | Final Step 1,524 `val_loss / PPL` | HellaSwag (`acc_norm`/raw) | ARC-Easy (`acc_norm`/raw) | PIQA (`acc_norm`/raw) | LAMBADA (`ppl`) | Prefill / CG Decode (`VRAM`) |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+  | *(Ref: H3 `static` pure-GLA)* | `73.8M` | `13.1m` | `66,499` | `3.06 GB` | `5.5133 / 247.97` | `5.0865 / 161.82` | `4.9631 / 143.04` | `32.5% / 32.5%` | `33.0% / 33.0%` | `49.0% / 54.5%` | `193,718.9` | `119k / 436.6` (`0.61 GB`, *H10*) |
+  | **`h12_hybrid71_static` (H12-A, 7:1)** | **`73.2M`** | `13.4m` | **`~67.5k`** | **`3.02 GB`** | `5.7961 / 329.01` | `5.1100 / 165.67` | **`4.9038 / 134.81`** (`-0.059`) | `28.5% / 30.5%` | `32.5% / 32.0%` | `47.5% / 56.0%` | **`99,662.2`** (**`1.94x`**) | **`113.4k / 436.1`** (`0.67 GB`) |
+  | *(Ref: H7-C `hyper_gate` pure-GLA)* | `74.2M` | `20.9m` | `41,610` | `3.83 GB` | `5.4551 / 233.95` | `5.0105 / 149.98` | `4.8626 / 129.36` | `29.0% / 32.0%` | `32.0% / 33.0%` | `50.0% / 55.5%` | `178,793.9` | `67.1k / 116.5` (`0.62 GB`) |
+  | **`h12_hybrid71_hyper_r48` (H12-B, 7:1 + Hyper)** | **`73.6M`** | **`20.5m`** | **`~41.0k`** | **`3.79 GB`** | `5.7400 / 311.06` | `5.0169 / 150.95` | **`4.7825 / 119.40`** (**`-0.080`**) | **`32.0% / 30.0%`** | **`33.0% / 33.0%`** | **`50.0% / 55.0%`** | **`87,409.9`** (**`2.05x`**) | `59.7k /` **`118.2`** (`0.61 GB`) |
+- **Takeaway:**
+  - **Best 50M-token scratch model yet!** Combining 1 global RoPE MHA layer (`layer 5`) with `Hyper-PILON` (**H12-B**, `73.6M`) drops val loss to **`4.7825 / 119.40`** (**`-0.0801` vs H7-C pure-GLA Hyper, `-0.1806` vs static pure-GLA, `-0.1276` vs 16L scratch `86.4M`**) — nearly matching 100M-token `48m_pilon_native` (`4.7064 / 110.66`) in **half the tokens**.
+  - **LAMBADA PPL cut in HALF on both runs** (`193.7k → 99.7k` static, `178.8k → 87.4k` Hyper — beating even 100M-token `48m_pilon_native`'s `97.8k`!) with **zero decode speed loss** (`436.1` vs `436.6` static CG; `118.2` vs `116.5` Hyper CG) and **`0.53M` fewer params**.
+  - **Key CUDA Graph gotcha fixed:** Keeping `k_positions` referenced inside `_get_or_capture_decode_graph`'s returned `entry` dict prevents Python GC from letting prefill overwrite its GPU buffer.
 
 ### H13: Flagship Combination (Winning Stack + H5 Upcycling + MoD Token-Skipping Training)
 - **Branch:** `exp/h13-flagship-combo`
