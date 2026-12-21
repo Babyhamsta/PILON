@@ -460,7 +460,8 @@ def _check_fold_parity(
 ) -> Tuple[float, float]:
     model.eval()
     model.unfold_for_inference()
-    x = torch.randint(0, 50257, (2, 128), device=device)
+    vocab_n = int(getattr(model.config, "vocab_size", 50257))
+    x = torch.randint(0, vocab_n, (2, 128), device=device)
     with torch.inference_mode(), autocast_ctx(amp_dtype, device):
         ref = get_logits(model, x).float()
     model.fold_for_inference(mode=fold_mode)

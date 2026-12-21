@@ -221,8 +221,11 @@ class TieredPrimitiveBank(nn.Module):
         top_indices: Optional[torch.Tensor] = None,
         active_primitives: Optional[int] = None,
         preselected: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        signed_weights: bool = False,
     ) -> torch.Tensor:
         """Sparse fused forward over hot tier."""
+        if signed_weights:
+            raise NotImplementedError("signed_weights=True is not yet supported for TieredPrimitiveBank.")
         hot_weights = self._remap_weights(weights)
 
         A = self.A_hot[:, :, :active_rank] if active_rank is not None else self.A_hot
