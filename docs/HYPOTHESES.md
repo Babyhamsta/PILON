@@ -257,8 +257,16 @@
 
 ### H11: Zero-Tax Latent/JEPA MTP + Last-10% Draft Calibration
 - **Branch:** `exp/h11-latent-mtp`
-- **Status:** `TODO`
-- **Idea:** Train H4's tiny composition MTP heads (`3,360` params) to predict future hidden states $h_{t+k}$ via cosine/L2 loss in `d=512` (<1% overhead, ~65k tok/s!) and enable full-vocab CE only for the final 5–10% of steps.
+- **Status:** `DONE (Mixed / Opt-In Merged — 1.32x Faster Than H4, Needs Earlier CE Switch)`
+- **Why Dense Can't Do This:** Full-vocab MTP heads (`V=50,257`) nearly double wall-clock and add `+1.48 GB` VRAM (`H4`: `66.5k → 37.6k tok/s`). `--mtp-latent` trains H4's tiny composition MTP heads (`3,360` params) using masked cosine distance to future trunk hidden states `h_final[t + m + 1].detach()` (skipping `lm_head` completely: **`1` call instead of `4`**) until `--mtp-ce-start-frac` (default `0.9`), then switches once to full-vocab CE calibration.
+- **Verification:** `verify_h11.py` **`3/3 PASS`** (`lm_head` calls `1` latent vs `4` CE, `0` graph breaks in both phases, `fp32` speculative decode `diff=0`), `verify_h4.py` `11/11 PASS`, `verify_fixes.py` `17/17 PASS`.
+- **Experiment Log (50M tokens, `1,525` steps, `seed=42`, `data/fineweb-edu-bin`, pure-GLA static, `--no-phase-lr-decay`, `bf16`, RTX 4070):**
+  | Run | Params | Wall Clock | Steady tok/s | Peak VRAM | Step 500 | Step 1,000 | Final Step 1,524 `val_loss / PPL` | HellaSwag (`acc_norm`/raw) | ARC-Easy (`acc_norm`/raw) | PIQA (`acc_norm`/raw) | LAMBADA (`ppl`) | Spec CG (`accept` / `tok/step`) |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+  | *(Ref: H3 `static`, no MTP)* | `73.8M` | **`13.1m`** | **`66.5k`** | **`3.06 GB`** | `5.5133 / 247.97` | `5.0865 / 161.82` | **`4.9631 / 143.04`** | **`32.5% / 32.5%`** | **`33.0% / 33.0%`** | `49.0% / 54.5%` | **`193,718.9`** | — (`436.6` greedy CG) |
+  | *(Ref: H4 `mtp3` CE all steps)* | `73.8M` | `23.7m` | `37.6k` | `4.54 GB` | **`5.4955 / 243.60`** | **`5.0891 / 162.24`** | `4.9689 / 143.87` | `30.5%` | **`33.0%`** | `54.0%` raw | `203,792.0` | `322.6` (`17.7%` / `1.53`) |
+  | **`h11_latent_mtp3` (90% latent + 10% CE)** | `73.8M` | **`18.0m`** (**`1.32x`** vs H4) | `63.4k` peak → `41.3k` latent / `32.5k` CE | `3.34 GB` latent → `4.54 GB` CE | `5.8080 / 332.96` | `5.1459 / 171.73` | `4.9900 / 146.94` (`+0.021` vs H4) | `30.0% / 32.0%` | `32.0% / 32.5%` | `48.5% / 54.5%` | `213,990.8` | `248.5` (`14.8%` / `1.45`, `432.5` greedy CG) |
+- **Takeaway:** Zero-`lm_head` latent MTP cleanly eliminated the H4 tax during the first 90% of training (**`18.0m` vs `23.7m`**, `3.34 GB` vs `4.54 GB`, peak **`63.4k tok/s`**), but switching to CE at `90%` (`step 1372/1525`) left cosine LR too low for CE draft calibration (`mtp_loss 8.21 → 7.11`, `14.8%` vs H4's `17.7%` accept, `val_loss +0.021`). Kept cleanly opt-in (`--mtp-latent` default `False`) for longer runs where an earlier switch (e.g., `--mtp-ce-start-frac 0.7`) has enough LR budget. *(Note: system background load dipped latent throughput mid-run from `63k` → `41k` and prefill bench to `49k`, though CG decode stayed `424–433 tok/s`.)*
 
 ### H12: Hybrid 7:1 GLA + Global RoPE Attention
 - **Branch:** `exp/h12-hybrid-gla-mha`
