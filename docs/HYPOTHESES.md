@@ -184,9 +184,9 @@
 
 ---
 
-## Wave 2 Hypothesis Backlog (H7–H13)
+## Wave 2 Hypothesis Backlog (H7–H14)
 
-> **Execution order (speed-first):** `H10 → H7 → H9 → H12 → H8 → H11 → H13` so fast CUDA-graphed decode lands first and accelerates every downstream experiment.
+> **Execution order (speed-first):** `H10 → H7 → H9 → H12 → H8 → H11 → H14 → H13` so fast CUDA-graphed decode lands first and accelerates every downstream experiment.
 
 ### H7: Direct Input-Conditioned Primitive Gating ("Hyper-PILON") + 10x H6 Recipe LR
 - **Branch:** `exp/h7-hyper-pilon-gating`
@@ -264,10 +264,12 @@
 ### H14: Super-Fast Dense → PILON Distillation (3-Stage Single-GPU Pipeline)
 - **Branch:** `exp/h14-fast-pilon-distill`
 - **Status:** `TODO`
+- **Why This Matters for Adoption:** Makes PILON an easy-to-adopt drop-in framework — ship a **one-command HuggingFace → PILON converter CLI** (e.g., `pilon-distill --teacher Qwen/Qwen2.5-1.5B --tokens 100M`) so anyone can distill a strong modern dense model into a compact, fast PILON model in a few hours on a single consumer GPU instead of pretraining from scratch.
 - **Idea:** Transfer trillions of tokens of modern teacher knowledge (e.g., Qwen2.5/3 3B–7B, Llama 3.2 3B, or SmolLM2-1.7B) into a compact Hyper-PILON + Hybrid GLA model in a few hours on one RTX 4070:
   1. **Joint SVD Primitive Bank Transplant (~2 min):** Factorize stacked teacher FFN matrices to warm-start PILON's shared `A`/`B` primitive bank & gating bias.
   2. **Layer-Wise Attention Transfer (MOHAWK/LoLCATs, ~15–30 min):** Align GLA outputs to teacher attention via local layer-wise MSE (keeping 1/8 global RoPE MHA per H12).
   3. **Offline Top-K Teacher Logit Memmap + Full-Speed KL (~2–4 hrs):** One offline pass saving top-32/64 teacher logits (`uint16` + `fp16`) to disk, then train PILON at full compiled `~60k tok/s` using top-K KL + CE.
+- **Success Metric:** Recover the bulk of a modern dense teacher's zero-shot benchmark quality (HellaSwag, ARC-Easy, PIQA, LAMBADA) in **a few hours on 1x RTX 4070**, while delivering PILON's lower VRAM and faster CUDA-graphed / long-context decode.
 
 ---
 
