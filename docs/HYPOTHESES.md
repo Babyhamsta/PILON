@@ -214,8 +214,21 @@
 
 ### H9: Global Shared Primitive Bank + Power-Law Heterogeneous Ranks
 - **Branch:** `exp/h9-global-powerlaw-bank`
-- **Status:** `TODO`
-- **Idea:** Replace 3 siloed band banks with one global bank shared across all layers (same/fewer params, larger operator vocabulary, 0 bank params added when upcycling) and test power-law heterogeneous ranks (`8×r64 + 16×r24 + 24×r8`).
+- **Status:** `DONE (WIN — Opt-In Merged)`
+- **Why Dense Can't Do This:** Siloing primitives into 3 isolated depth bands limits cross-depth reuse and triples bank storage. `--global-bank` shares one bank across all layers (`0` bank params added when upcycling depth!), and `--primitive-ranks` (e.g. `8x48,16x24,24x8`) packs power-law heterogeneous ranks into a single contiguous 2D matrix routed to `muon_2d` with zero Python loops or syncs.
+- **Verification:** `verify_h9.py` **`4/4 PASS`** (`fp32_diff=1.43e-06`, `q_cache_diff=0.00e+00`, `parameter_count()` exact, `muon_2d_prim_tensors=4`, `0` graph breaks, `2x fp32 diff=0, 2x bf16 finite/clean` CG decode), `verify_fixes.py` `17/17 PASS`, `verify_optimizations.py` `7/7 PASS`, `verify_h7.py` `5/5 PASS`.
+- **Experiment Log (50M tokens, `1,525` steps, `seed=42`, `data/fineweb-edu-bin`, `--no-phase-lr-decay`, `bf16`, RTX 4070):**
+  | Run | Params | Wall Clock | Steady tok/s | Peak VRAM | Step 500 | Step 1,000 | Final Step 1,524 `val_loss / PPL` | HellaSwag (`acc_norm`/raw) | ARC-Easy (`acc_norm`/raw) | PIQA (`acc_norm`/raw) | LAMBADA (`ppl`) | Prefill / CG Decode (`VRAM`) |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+  | *(Ref: H7-B 3-band `r=16`, Hyper)* | `50.6M` | `14.3m` | `62,116` | `2.88 GB` | `5.5199 / 249.61` | `5.0834 / 161.32` | `4.9484 / 140.95` | `30.0% / 32.5%` | `32.5% / 31.5%` | `47.5% / 54.0%` | `202,378.4` | `63.5k / 254.9` (`0.52 GB`) |
+  | *(Ref: H7-C 3-band `r=48`, Hyper)* | `74.2M` | `20.9m` | `41,610` | `3.83 GB` | `5.4551 / 233.95` | `5.0105 / 149.98` | **`4.8626 / 129.36`** | `29.0% / 32.0%` | `32.0% / 33.0%` | `50.0% / 55.5%` | `178,793.9` | `67.1k / 116.5` (`0.62 GB`) |
+  | **`h9_global_hyper_r48` (H9-A, 1 global `P=48, r=48`)** | **`50.6M` (`-31.8%`)** | `20.3m` | `42,931` | `3.48 GB` | **`5.4998 / 244.65`** | **`5.0652 / 158.42`** | **`4.9284 / 138.16`** | `28.0% / 32.0%` | `31.0% / 32.0%` | **`51.0% / 56.0%`** | `200,186.9` | `65.5k / 118.6` (`0.52 GB`) |
+  | `h9_global_hyper_p96_r24` (H9-B, 1 global `P=96, r=24`) | `51.0M` | `20.6m` | `42,128` | `3.49 GB` | `5.5090 / 246.91` | `5.0657 / 158.49` | `4.9310 / 138.52` | `30.5% / 31.5%` | `31.0% / 29.5%` | `47.5% / 53.5%` | **`181,431.2`** | `63.3k / 115.5` (`0.53 GB`) |
+  | `h9_global_powerlaw_hyper` (H9-C, `8x48,16x24,24x8`) | **`43.7M` (`-41.1%`)** | **`15.2m`** | **`55,479`** | **`2.87 GB`** | `5.5566 / 258.95` | `5.1157 / 166.62` | `4.9839 / 146.04` | `30.0% / 31.0%` | `30.5% / 29.0%` | `49.5% / 54.0%` | `190,624.7` | **`66.6k / 226.6`** (`0.50 GB`) |
+- **Takeaway:**
+  - **`H9-A` (`50.6M`, 1 global bank `P=48, r=48`)** is a big parameter-efficiency win: **`4.9284 / 138.16`** beats 3-band `50.6M` H7-B (`4.9484`), beats 3-band `73.8M` static (`4.9631`), **and even beats `73.8M` H6-B MoE (`4.9297`) with `23.3M` fewer params!**
+  - `H9-B` (`P=96, r=24`, `51.0M`) nearly tied `H9-A` (`4.9310` vs `4.9284`), confirming **total active rank `P*r`** drives quality at matched params.
+  - `H9-C` (power-law `total_r=960`, **`43.7M`**) traded `-0.055` loss for **`55.5k tok/s` train**, **`2.87 GB` VRAM**, and **`226.6 tok/s` CG decode (`1.55x` GPT-2 124M)** — beating historical dense-48M step 3,000 (`5.0592`) at half the tokens and `43.7M` params.
 
 ### H10: Pure-PyTorch `T=1` GLA + CUDA-Graphed Autoregressive & Speculative Decode
 - **Branch:** `exp/h10-cuda-graph-decode`
@@ -247,6 +260,14 @@
 - **Branch:** `exp/h13-flagship-combo`
 - **Status:** `TODO`
 - **Idea:** Combine the verified winners from H1–H12 with Mixture-of-Depths token skipping in middle-layer FFNs during training, scaling `8L → 16L` (and beyond) on a single RTX 4070.
+
+### H14: Super-Fast Dense → PILON Distillation (3-Stage Single-GPU Pipeline)
+- **Branch:** `exp/h14-fast-pilon-distill`
+- **Status:** `TODO`
+- **Idea:** Transfer trillions of tokens of modern teacher knowledge (e.g., Qwen2.5/3 3B–7B, Llama 3.2 3B, or SmolLM2-1.7B) into a compact Hyper-PILON + Hybrid GLA model in a few hours on one RTX 4070:
+  1. **Joint SVD Primitive Bank Transplant (~2 min):** Factorize stacked teacher FFN matrices to warm-start PILON's shared `A`/`B` primitive bank & gating bias.
+  2. **Layer-Wise Attention Transfer (MOHAWK/LoLCATs, ~15–30 min):** Align GLA outputs to teacher attention via local layer-wise MSE (keeping 1/8 global RoPE MHA per H12).
+  3. **Offline Top-K Teacher Logit Memmap + Full-Speed KL (~2–4 hrs):** One offline pass saving top-32/64 teacher logits (`uint16` + `fp16`) to disk, then train PILON at full compiled `~60k tok/s` using top-K KL + CE.
 
 ---
 

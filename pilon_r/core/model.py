@@ -582,6 +582,7 @@ class PILONTransformer(nn.Module):
                 swap_interval=pc.swap_interval,
                 ternary=pc.ternary_primitives,
                 activation_bits=pc.activation_bits,
+                primitive_ranks=getattr(pc, "primitive_ranks", None),
             )
 
         # Track whether attention uses recurrence (affects cache format)

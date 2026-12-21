@@ -50,6 +50,8 @@ class PrimitiveConfig:
     # Generous initial config (tighten in Phase A.2, not now)
     n_primitives: int = 48
     rank: int = 48
+    # H9: Optional per-primitive heterogeneous ranks (len == n_primitives). None = uniform `rank`.
+    primitive_ranks: Optional[List[int]] = None
     top_k: int = 8
     # Optional per-projection top_k overrides (None = use top_k)
     top_k_fc1: Optional[int] = None
