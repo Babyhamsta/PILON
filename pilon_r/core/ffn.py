@@ -1537,6 +1537,115 @@ class MoECompositionalFFN(nn.Module):
         return entropy
 
 
+class HyperCompositionalFFN(nn.Module):
+    """
+    H7: Direct Input-Conditioned Primitive Gating ("Hyper-PILON").
+
+    Drops discrete experts, softmax convex-hull constraint, and load-balancing
+    aux loss. A tiny per-token linear gate outputs unconstrained signed
+    primitive amplitudes (L2-normalized to match uniform 1/P variance) directly
+    into `PrimitiveBank.forward_token_weighted`.
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        d_ff: int,
+        layer_idx: int,
+        primitive_banks: BandPrimitiveBanks,
+        n_primitives: int,
+        dropout: float = 0.0,
+        activation: str = "gelu",
+        use_subln: bool = False,
+    ):
+        super().__init__()
+        self.d_model = d_model
+        self.d_ff = d_ff
+        self.layer_idx = layer_idx
+        self.n_primitives = n_primitives
+        self.primitive_banks = primitive_banks
+        # Cache band name string to avoid Dynamo guards on layer_idx lookup
+        self._band_name: Optional[str] = (
+            primitive_banks.get_band_name(layer_idx)
+            if hasattr(primitive_banks, "get_band_name")
+            else None
+        )
+
+        # Fused per-token primitive gate for fc1 + fc2
+        self.gate_proj = nn.Linear(d_model, 2 * n_primitives, bias=True)
+        nn.init.normal_(self.gate_proj.weight, mean=0.0, std=0.02)
+        nn.init.ones_(self.gate_proj.bias)
+
+        self.dropout = nn.Dropout(dropout)
+        _act_map = {
+            "gelu": F.gelu,
+            "relu": F.relu,
+            "silu": F.silu,
+        }
+        if activation == "squared_relu":
+            self.activation = lambda x: F.relu(x).square()
+        elif activation in _act_map:
+            self.activation = _act_map[activation]
+        else:
+            raise ValueError(f"Unknown activation: {activation}")
+
+        self.subln = _RMSNorm(d_model) if use_subln else None
+        self.active_rank: Optional[int] = None
+        self.active_primitives: Optional[int] = None
+
+    def fold_for_inference(self, mode: str = "auto") -> bool:
+        """Dynamic per-token gating cannot be statically folded."""
+        return False
+
+    def unfold_for_inference(self) -> None:
+        """No-op for dynamic Hyper-PILON layers."""
+        return None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self._band_name is not None:
+            fc1_bank = self.primitive_banks.fc1_banks[self._band_name]
+            fc2_bank = self.primitive_banks.fc2_banks[self._band_name]
+        else:
+            fc1_bank = self.primitive_banks.get_fc1_bank(self.layer_idx)
+            fc2_bank = self.primitive_banks.get_fc2_bank(self.layer_idx)
+
+        raw = self.gate_proj(x)
+        raw_fc1, raw_fc2 = raw.chunk(2, dim=-1)
+
+        if self.active_primitives is not None and self.active_primitives < self.n_primitives:
+            active_n = max(1, min(self.n_primitives, int(self.active_primitives)))
+            raw_fc1 = raw_fc1[..., :active_n]
+            raw_fc2 = raw_fc2[..., :active_n]
+        else:
+            active_n = self.n_primitives
+
+        # Match uniform 1/P L2 norm while leaving per-token signs/zeros unconstrained
+        inv_sqrt_p = active_n ** -0.5
+        w_fc1 = F.normalize(
+            raw_fc1.reshape(-1, active_n).float(), p=2, dim=-1, eps=1e-6
+        ).to(dtype=x.dtype) * inv_sqrt_p
+        w_fc2 = F.normalize(
+            raw_fc2.reshape(-1, active_n).float(), p=2, dim=-1, eps=1e-6
+        ).to(dtype=x.dtype) * inv_sqrt_p
+
+        h = fc1_bank.forward_token_weighted(
+            x,
+            w_fc1,
+            active_rank=self.active_rank,
+            active_primitives=self.active_primitives,
+        )
+        h = self.dropout(self.activation(h))
+        out = fc2_bank.forward_token_weighted(
+            h,
+            w_fc2,
+            active_rank=self.active_rank,
+            active_primitives=self.active_primitives,
+        )
+        if self.subln is not None:
+            out = self.subln(out)
+        return out
+
+
 def create_ffn(
     ffn_type: str,
     d_model: int,
@@ -1554,6 +1663,7 @@ def create_ffn(
     forward_fast_min_topk: Optional[int] = None,
     moe_config: Optional[Any] = None,  # MoEConfig from config.py
     use_subln: bool = False,
+    composition_type: str = "static_per_layer",
 ) -> nn.Module:
     """
     Factory function to create FFN layer.
@@ -1604,6 +1714,18 @@ def create_ffn(
                 load_balancing=moe_config.load_balancing,
                 use_subln=use_subln,
                 dispatch_mode=getattr(moe_config, "dispatch_mode", "legacy"),
+            )
+        elif composition_type == "hyper_gate":
+            # H7: Direct input-conditioned primitive gating (Hyper-PILON)
+            return HyperCompositionalFFN(
+                d_model=d_model,
+                d_ff=d_ff,
+                layer_idx=layer_idx,
+                primitive_banks=primitive_banks,
+                n_primitives=n_primitives,
+                dropout=dropout,
+                activation=activation,
+                use_subln=use_subln,
             )
         else:
             # Phase A: Static composition

@@ -14,7 +14,7 @@ from torch.utils.checkpoint import checkpoint
 
 from .config import ModelConfig, PrimitiveConfig, MoEConfig
 from .primitives import BandPrimitiveBanks, LayerCompositionWeights
-from .ffn import create_ffn, CompositionalFFN, MoECompositionalFFN
+from .ffn import create_ffn, CompositionalFFN, HyperCompositionalFFN, MoECompositionalFFN
 from .early_exit import ExitGate
 from .attention import (
     create_attention,
@@ -318,6 +318,7 @@ class TransformerBlock(nn.Module):
         exit_threshold: float = 0.5,
         # Ternary stability
         use_subln: bool = False,
+        composition_type: str = "static_per_layer",
         # Phase C: Attention variant
         attention_type: str = "standard_mha",
         attn_primitive_banks: Optional[AttentionPrimitiveBanks] = None,
@@ -382,6 +383,7 @@ class TransformerBlock(nn.Module):
             forward_fast_mode=forward_fast_mode,
             forward_fast_min_topk=forward_fast_min_topk,
             use_subln=use_subln,
+            composition_type=composition_type,
         )
 
         self.dropout = nn.Dropout(dropout)
@@ -649,6 +651,7 @@ class PILONTransformer(nn.Module):
                 enable_early_exit=config.enable_early_exit,
                 exit_threshold=config.exit_threshold,
                 use_subln=use_subln,
+                composition_type=config.primitive_config.composition_type if config.ffn_type == "compositional" else "static_per_layer",
                 # Phase C attention params
                 attention_type=config.attention_type,
                 attn_primitive_banks=self.attn_primitive_banks,
@@ -1689,6 +1692,10 @@ class PILONTransformer(nn.Module):
         for layer in self.layers:
             if isinstance(layer.ffn, CompositionalFFN):
                 ffn_params += sum(p.numel() for p in layer.ffn.composition_weights.parameters())
+                if getattr(layer.ffn, "subln", None) is not None:
+                    subln_params += sum(p.numel() for p in layer.ffn.subln.parameters())
+            elif isinstance(layer.ffn, HyperCompositionalFFN):
+                ffn_params += sum(p.numel() for p in layer.ffn.gate_proj.parameters())
                 if getattr(layer.ffn, "subln", None) is not None:
                     subln_params += sum(p.numel() for p in layer.ffn.subln.parameters())
             elif isinstance(layer.ffn, MoECompositionalFFN):
