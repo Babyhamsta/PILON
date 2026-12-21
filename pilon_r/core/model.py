@@ -745,6 +745,8 @@ class PILONTransformer(nn.Module):
             ])
 
         self._init_weights()
+        # H11: Toggle between zero-tax latent cosine loss and full-vocab CE calibration
+        self.mtp_use_ce: bool = not bool(getattr(config, "mtp_latent_mode", False))
         # H10: CUDA-graph caches for pure-PyTorch GLA decode & speculative verify
         self._cg_decode_cache: Dict[Tuple, Dict[str, Any]] = {}
         self._cg_verify_cache: Dict[Tuple, Dict[str, Any]] = {}
@@ -1138,19 +1140,29 @@ class PILONTransformer(nn.Module):
             )
             output["loss"] = loss
 
-        # H4: Multi-Token Prediction auxiliary loss (head m predicts t + m + 2)
+        # H4/H11: Multi-Token Prediction auxiliary loss (head m predicts t + m + 2)
         if labels is not None and self.mtp_heads is not None and self.training:
+            use_latent = bool(getattr(self.config, "mtp_latent_mode", False)) and not bool(self.mtp_use_ce)
             h_m = h_final
             mtp_losses = []
             for m_idx, head in enumerate(self.mtp_heads):
                 h_m = head(h_m)
                 offset = m_idx + 2
                 if seq_len > offset:
-                    mtp_logits = self.lm_head(h_m[:, :-offset, :].reshape(-1, h_m.size(-1)))
-                    mtp_targets = labels[:, offset:].reshape(-1)
-                    mtp_losses.append(
-                        F.cross_entropy(mtp_logits, mtp_targets, ignore_index=-100)
-                    )
+                    if use_latent:
+                        # H11: Align h_m[t] with h_final[t + m_idx + 1], which predicts labels[t + m_idx + 2]
+                        pred_h = h_m[:, :-offset, :].float()
+                        tgt_h = h_final[:, (offset - 1) : -1, :].detach().float()
+                        mask = (labels[:, offset:] != -100).to(dtype=torch.float32)
+                        cos = F.cosine_similarity(pred_h, tgt_h, dim=-1, eps=1e-6)
+                        dist = (1.0 - cos) * mask
+                        mtp_losses.append(dist.sum() / mask.sum().clamp(min=1.0))
+                    else:
+                        mtp_logits = self.lm_head(h_m[:, :-offset, :].reshape(-1, h_m.size(-1)))
+                        mtp_targets = labels[:, offset:].reshape(-1)
+                        mtp_losses.append(
+                            F.cross_entropy(mtp_logits, mtp_targets, ignore_index=-100)
+                        )
             if mtp_losses:
                 output["mtp_loss"] = sum(mtp_losses) / len(mtp_losses)
 

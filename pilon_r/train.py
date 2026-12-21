@@ -1093,6 +1093,12 @@ def train_v2(args: argparse.Namespace) -> None:
         model_config.mtp_loss_weight = float(args.mtp_loss_weight)
     if getattr(args, "mtp_top_k", None) is not None:
         model_config.mtp_top_k = int(args.mtp_top_k)
+    if getattr(args, "mtp_latent", False):
+        model_config.mtp_latent_mode = True
+        model_config.mtp_ce_start_frac = float(getattr(args, "mtp_ce_start_frac", 0.9))
+        logger.info(
+            f"H11 latent/JEPA MTP ENABLED: ce_start_frac={model_config.mtp_ce_start_frac:.2f}"
+        )
 
     # Ternary quantization (BitNet b1.58)
     if model_config.ffn_type == "compositional":
@@ -1807,6 +1813,13 @@ def train_v2(args: argparse.Namespace) -> None:
                 group["lr"] = base_lr * float(group.get("lr_scale", 1.0))
 
         tokens_in_step = 0
+        # H11: Switch MTP heads from zero-tax latent cosine loss to full-vocab CE in final phase
+        if getattr(model_config, "mtp_latent_mode", False) and getattr(raw_model, "mtp_heads", None) is not None:
+            ce_start_step = int(train_config.total_steps * float(getattr(model_config, "mtp_ce_start_frac", 0.9)))
+            should_use_ce = step >= ce_start_step
+            if bool(raw_model.mtp_use_ce) != should_use_ce:
+                raw_model.mtp_use_ce = should_use_ce
+                logger.info(f"H11 MTP switched to {'full-vocab CE calibration' if should_use_ce else 'latent cosine loss'} at step {step}/{train_config.total_steps}")
         lm_loss_accum = None
         distill_loss_accum = None
         distill_loss_count = 0
@@ -2451,6 +2464,11 @@ def main() -> None:
                         help="Loss weight for auxiliary MTP loss")
     parser.add_argument("--mtp-top-k", type=int, default=4,
                         help="Top-k primitives per MTP head")
+    # H11: Zero-tax latent/JEPA MTP + last-10% CE draft calibration
+    parser.add_argument("--mtp-latent", action="store_true",
+                        help="Train MTP heads with hidden-state cosine loss (skip lm_head) until --mtp-ce-start-frac (H11)")
+    parser.add_argument("--mtp-ce-start-frac", type=float, default=0.9,
+                        help="Fraction of training steps after which MTP switches from latent loss to CE (H11)")
     # H5: Pretrained primitive bank upcycling (depth expansion)
     parser.add_argument("--n-layers", type=int, default=None,
                         help="Override transformer layer count (proportionally scales primitive bands)")

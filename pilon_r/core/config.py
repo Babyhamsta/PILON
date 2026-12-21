@@ -148,6 +148,9 @@ class ModelConfig:
     mtp_n_heads: int = 0
     mtp_loss_weight: float = 0.3
     mtp_top_k: int = 4
+    # H11: Zero-tax latent/JEPA MTP loss for first mtp_ce_start_frac of training
+    mtp_latent_mode: bool = False
+    mtp_ce_start_frac: float = 0.9
 
     def get_baseline_config(self) -> "ModelConfig":
         """Return a copy with standard FFN (and matching dense attention) for baseline comparison."""
