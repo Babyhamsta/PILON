@@ -287,8 +287,22 @@
 
 ### H13: Flagship Combination (Winning Stack + H5 Upcycling + MoD Token-Skipping Training)
 - **Branch:** `exp/h13-flagship-combo`
-- **Status:** `TODO`
-- **Idea:** Combine the verified winners from H1–H12 with Mixture-of-Depths token skipping in middle-layer FFNs during training, scaling `8L → 16L` (and beyond) on a single RTX 4070.
+- **Status:** `DONE (MASSIVE WIN — Merged; Best Scratch PILON & MoD Speed+Loss Win!)`
+- **Design:**
+  1. Fixed `pilon_r/core/upcycle.py` to unwrap `HybridAttention.inner` when zeroing `out_proj.weight` (plus `primitive_ranks` check) so H5 upcycling works seamlessly with H12 Hybrid + H7 Hyper-PILON + H9 Global Bank.
+  2. Added opt-in branchless Mixture-of-Depths (MoD) FFN token skipping (`--mod-capacity`, `--mod-layers`) via `torch.topk` gather → FFN on top-`C` tokens → sigmoid-weighted `scatter_add_` (`0` syncs, `0` graph breaks, bypassed at `T=1` CG decode).
+- **Verification:** `verify_h13.py` **`3/3 PASS`** (`Hybrid+Hyper+Global` `4L→8L` exact step-0 identity **`max_logit_diff=0.00e+00`**, MoD `0` graph breaks, non-zero router/FFN grads, exact `parameter_count()`, `fp32` CG decode `diff=0`), `verify_h5.py` `7/7 PASS`, `verify_fixes.py` `17/17 PASS`.
+- **Experiment Log (`data/fineweb-edu-bin`, `seed=42`, `--no-phase-lr-decay`, `bf16`, RTX 4070):**
+  | Run | Params | Tokens | Wall Clock | Steady tok/s | Peak VRAM | Step 500 | Step 1,000 | Final Step 1,524 `val_loss / PPL` | HellaSwag (`acc_norm`/raw) | ARC-Easy (`acc_norm`/raw) | PIQA (`acc_norm`/raw) | LAMBADA (`acc` / ppl) | Prefill / CG Decode (`VRAM`) |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+  | **`h13_flagship_8L_50m`** (H12+H7+H9) | **`50.0M`** (`-32.2%`) | `50M` | `20.0m` | `~43.8k` | `3.43 GB` | `5.7800 / 323.76` | `5.0583 / 157.33` | `4.8389 / 126.32` | **`32.5% / 32.0%`** | `33.5% / 32.5%` | `49.5% / 55.0%` | `0.0%` (`ppl 85,361.4`) | `32.9k / 116.9` (`0.51 GB`) |
+  | **`h13_flagship_8L_mod50`** (+MoD 50%) | **`50.0M`** (`-32.2%`) | `50M` | **`18.0m`** | **`~50.0k`** (`+14%`) | **`3.13 GB`** (`-0.30`) | `5.7698 / 320.48` | `5.0302 / 152.96` | **`4.8106 / 122.80`** (`-0.028`) | **`32.5% / 32.0%`** | `32.5% / 30.5%` | `48.0% / 55.0%` | `0.0%` (**`ppl 81,123.2`**) | **`72.6k / 117.1`** (`0.51 GB`) |
+  | **`h13_flagship_16L_upcycled`** (H12-B→16L) | **`86.7M`** | `100M` cum. (`50+50M`) | `37.2m` *(+20.5m 8L)* | `~23.6k` | `6.08 GB` | **`4.6776 / 107.51`** | **`4.4232 / 83.37`** | **`4.2928 / 73.17`** | `29.5% / 33.0%` | **`38.0% / 38.0%`** | `50.5% / 54.5%` | **`3.0%`** (**`ppl 15,823.6`**) | `35.4k / 60.5` (`0.69 GB`) |
+  | *(Ref: `GPT-2 124M`, HF)* | `124.4M` | `~40B+` | — | — | — | — | — | `3.3780 / 29.31` | `40.0% / 35.5%` | `38.0% / 41.5%` | `61.0% / 61.0%` | `36.0%` (`ppl 34.0`) | `80.6k / 146.0` (`1.07 GB`) |
+  | *(Ref: `SmolLM2-135M`, HF eager)* | `134.5M` | `~2T` | — | — | — | — | — | — | `43.5% / 41.5%` | `56.5% / 57.5%` | `67.0% / 65.0%` | `43.5%` (`ppl 18.4`) | `35.3k / 36.3` (`1.14 GB`) |
+- **Takeaway:**
+  - **Every piece stacked multiplicatively:** **`h13_flagship_8L_mod50` (`50.0M`)** beat non-MoD H13-A on **loss (`4.8106` vs `4.8389`)**, **speed (`50.0k` vs `43.8k tok/s`, `+14%`)**, **VRAM (`3.13` vs `3.43 GB`)**, **prefill (`72.6k` vs `32.9k`)**, and **LAMBADA (`ppl 81.1k` vs `85.4k`)** — beating `73.8M` static (`4.9631`) by **`-0.1525` loss** and `86.4M` 16L scratch (`4.9101`) by **`-0.0995` loss** with **`36.4M` fewer params**!
+  - **New best scratch PILON model:** **`h13_flagship_16L_upcycled` (`86.7M`, `100M` cumulative tok)** hit **`4.2928 / 73.17`** (**beats 500M-token Phase C2 `4.403 / 81.7` in 5x fewer tokens!**), **matched GPT-2 124M on ARC-Easy (`38.0%`) from scratch**, and became the **first scratch PILON model with >0% LAMBADA (`3.0%`, `ppl 15,823.6` — `5.5x` lower than H12-B!)**.
 
 ### H14: Super-Fast Dense → PILON Distillation (3-Stage Single-GPU Pipeline)
 - **Branch:** `exp/h14-fast-pilon-distill`

@@ -99,6 +99,11 @@ def upcycle_model_from_checkpoint(
     if src_cfg.ffn_type == "compositional":
         checks.append(("n_primitives", src_cfg.primitive_config.n_primitives, tgt_cfg.primitive_config.n_primitives))
         checks.append(("rank", src_cfg.primitive_config.rank, tgt_cfg.primitive_config.rank))
+        checks.append((
+            "primitive_ranks",
+            getattr(src_cfg.primitive_config, "primitive_ranks", None),
+            getattr(tgt_cfg.primitive_config, "primitive_ranks", None),
+        ))
     for field_name, sv, tv in checks:
         if sv != tv:
             raise ValueError(
@@ -144,7 +149,10 @@ def upcycle_model_from_checkpoint(
         filtered = {k: v for k, v in src_sd.items() if k in dst_sd and dst_sd[k].shape == v.shape}
         dst_layer.load_state_dict(filtered, strict=False)
         # Zero residual outputs for exact identity preservation at step 0
-        if hasattr(dst_layer.attention, "out_proj") and hasattr(dst_layer.attention.out_proj, "weight"):
+        inner_attn = getattr(dst_layer.attention, "inner", dst_layer.attention)
+        if hasattr(inner_attn, "out_proj") and hasattr(inner_attn.out_proj, "weight"):
+            inner_attn.out_proj.weight.zero_()
+        elif hasattr(dst_layer.attention, "out_proj") and hasattr(dst_layer.attention.out_proj, "weight"):
             dst_layer.attention.out_proj.weight.zero_()
         ffn = dst_layer.ffn
         if getattr(ffn, "subln", None) is not None and hasattr(ffn.subln, "weight"):

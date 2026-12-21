@@ -1179,6 +1179,16 @@ def train_v2(args: argparse.Namespace) -> None:
         model_config.hybrid_mha_layers = mha_layers
         logger.info(f"H12 hybrid MHA layers: {mha_layers} (remaining layers use GLA)")
 
+    # H13: Opt-in Mixture-of-Depths (MoD) FFN token skipping
+    if getattr(args, "mod_capacity", 1.0) < 1.0 and getattr(args, "mod_layers", None):
+        mod_layers = [int(s.strip()) for s in str(args.mod_layers).split(",") if s.strip()]
+        for idx in mod_layers:
+            if idx < 0 or idx >= model_config.n_layers:
+                raise ValueError(f"--mod-layers index {idx} out of range [0, {model_config.n_layers - 1}]")
+        model_config.mod_capacity = float(args.mod_capacity)
+        model_config.mod_layers = mod_layers
+        logger.info(f"H13 MoD FFN token skipping ENABLED: capacity={model_config.mod_capacity:.2f}, layers={mod_layers}")
+
     # Override sequence length if specified
     if args.seq_len is not None:
         model_config.max_seq_len = args.seq_len
@@ -2482,6 +2492,11 @@ def main() -> None:
     # H12: Hybrid GLA + global RoPE MHA layers
     parser.add_argument("--hybrid-mha-layers", type=str, default=None,
                         help="Comma-separated layer indices using global RoPE MHA when --attention-type hybrid (H12)")
+    # H13: Opt-in MoD middle-layer FFN token skipping
+    parser.add_argument("--mod-capacity", type=float, default=1.0,
+                        help="Fraction of tokens routed through FFN on --mod-layers (1.0 = disabled, H13)")
+    parser.add_argument("--mod-layers", type=str, default=None,
+                        help="Comma-separated layer indices using MoD FFN token skipping (H13)")
 
     args = parser.parse_args()
     args.tf32 = not args.no_tf32
