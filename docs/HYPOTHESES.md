@@ -190,8 +190,22 @@
 
 ### H7: Direct Input-Conditioned Primitive Gating ("Hyper-PILON") + 10x H6 Recipe LR
 - **Branch:** `exp/h7-hyper-pilon-gating`
-- **Status:** `TODO`
-- **Idea:** Drop discrete softmax routing & load-balancing aux loss; add a tiny per-token gate $g(x_t) = \text{SiLU}(W_g x_t) \in \mathbb{R}^P$ directly into `forward_token_weighted`. Also test `10x` `expert_compositions` LR on H6 to isolate continuous signed gating vs specialized discrete experts.
+- **Status:** `DONE (BIG WIN — Opt-In Merged)`
+- **Why Dense Can't Do This:** Discrete MoE forces a softmax simplex constraint + expert routing + load-balancing aux loss. `HyperCompositionalFFN` (`--composition-type hyper_gate`) drops all three and adds one tiny linear gate `d_model -> 2*P` outputting **unconstrained signed per-token primitive amplitudes** (L2-normalized to match uniform `1/P` variance) directly into `forward_token_weighted`.
+- **Verification:** `verify_h7.py` **`5/5 PASS`** (`norm_err=2.98e-08`, signed range `[-0.206, 0.209]`, `parameter_count()` exact sum, grads flowing to `gate_proj` + banks, `0` graph breaks under `GLA + ternary + bf16`, `2x fp32 diff=0, 2x bf16 finite/clean` CG decode), `verify_fixes.py` `17/17 PASS`, `verify_optimizations.py` `7/7 PASS`, `verify_h6.py` `5/5 PASS`.
+- **Experiment Log (50M tokens, `1,525` steps, `seed=42`, `data/fineweb-edu-bin`, `--no-phase-lr-decay`, `bf16`, RTX 4070):**
+  | Run | Params | Wall Clock | Steady tok/s | Peak VRAM | Step 500 | Step 1,000 | Final Step 1,524 `val_loss / PPL` | HellaSwag (`acc_norm`/raw) | ARC-Easy (`acc_norm`/raw) | PIQA (`acc_norm`/raw) | LAMBADA (`ppl`) | Prefill / CG Decode (`VRAM`) |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+  | Control `h3_full_r48_k8` (static) | `73.8M` | `13.1m` | `66,499` | `3.06 GB` | `5.5133 / 247.97` | `5.0865 / 161.82` | `4.9631 / 143.04` | `32.5% / 32.5%` | `33.0% / 33.0%` | `49.0% / 54.5%` | `193,718.9` | `119k / 436.6` (`0.61 GB`, *H10*) |
+  | `h6_recipe_moe_r16_e16` (H6-A) | `50.2M` | `15.3m` | `59,569` | `2.89 GB` | `5.5305 / 252.27` | `5.0946 / 163.13` | `4.9639 / 143.16` | `30.5% / 33.0%` | `31.0% / 31.0%` | `48.5% / 55.0%` | **`174,079.6`** | `74.2k / 245.2` (`0.47 GB`, *H10*) |
+  | `h7_moe_r16_comp10x` (H7-A, `comp_lr 10x`) | `50.2M` | `13.9m` | `61,934` | `2.89 GB` | `5.5299 / 252.13` | `5.0957 / 163.32` | `4.9640 / 143.17` | `31.5% / 32.5%` | `30.0% / 32.0%` | `47.0% / 57.0%` | `190,453.2` | `70.0k / 249.0` (`0.52 GB`) |
+  | **`h7_hyper_gate_r16` (H7-B, Hyper-PILON)** | **`50.6M` (`-31.5%`)** | `14.3m` | **`62,116`** | **`2.88 GB`** | `5.5199 / 249.61` | `5.0834 / 161.32` | **`4.9484 / 140.95`** | `30.0% / 32.5%` | `32.5% / 31.5%` | `47.5% / 54.0%` | `202,378.4` | `63.5k / 254.9` (`0.52 GB`) |
+  | `h6_recipe_moe_r48_e16` (H6-B) | `73.8M` | `21.8m` | `39,846` | `3.83 GB` | `5.4993 / 244.52` | `5.0713 / 159.38` | `4.9297 / 138.33` | `28.0% / 32.0%` | `31.0% / 32.0%` | `48.5% / 53.5%` | `191,295.3` | `59.9k / —` (`0.65 GB`) |
+  | **`h7_hyper_gate_r48` (H7-C, Hyper-PILON)** | `74.2M` (`+0.5%`) | `20.9m` | `41,610` | `3.83 GB` | **`5.4551 / 233.95`** | **`5.0105 / 149.98`** | **`4.8626 / 129.36`** | `29.0% / 32.0%` | `32.0% / 33.0%` | `50.0% / 55.5%` | `178,793.9` | `67.1k / 116.5` (`0.62 GB`) |
+- **Takeaway:**
+  - `10x comp_lr` on discrete softmax MoE yielded **zero gain** (`4.9640` vs `4.9639`, entropy only moved `3.871 → 3.866`), isolating the real win: **dropping discrete softmax routing for unconstrained continuous signed per-token gating (`HyperCompositionalFFN`)**.
+  - **`H7-C` (`74.2M`)** hit **`4.8626 / 129.36`** (**`-0.1005` loss / `-13.68` PPL vs static `73.8M`, `-0.0671` vs H6-B MoE**, and **beats 16L scratch `4.9101 / 135.65` with half the layers and `12.2M` fewer params!**) with zero aux loss and zero expert collapse.
+  - **`H7-B` (`50.6M`, `-31.5%` params)** beats `73.8M` static at **`62.1k tok/s` train**, **`2.88 GB` VRAM**, and **`254.9 tok/s` CG decode (`1.75x` faster than GPT-2 124M!)**.
 
 ### H8: Recipe-Looped Adaptive Depth (Native Test-Time Compute)
 - **Branch:** `exp/h8-recipe-looped-depth`

@@ -1034,6 +1034,8 @@ def train_v2(args: argparse.Namespace) -> None:
             model_config.primitive_config.top_k_fc2 = args.top_k_fc2
         if args.composition_temp is not None:
             model_config.primitive_config.temperature = args.composition_temp
+        if args.composition_type is not None:
+            model_config.primitive_config.composition_type = args.composition_type
         if args.forward_fast_mode is not None:
             model_config.primitive_config.forward_fast_mode = args.forward_fast_mode
         if args.forward_fast_min_topk is not None:
@@ -2279,6 +2281,8 @@ def main() -> None:
     parser.add_argument("--uniform-topk-phase1", action="store_true", help="Use uniform weights for top-k in phase1")
     parser.add_argument("--topk-cache-steps", type=int, default=None, help="Cache top-k indices for N steps")
     parser.add_argument("--composition-temp", type=float, default=None, help="Override composition softmax temperature")
+    parser.add_argument("--composition-type", type=str, choices=["static_per_layer", "hyper_gate"], default=None,
+                        help="Compositional FFN weighting mode: 'static_per_layer' (default) or 'hyper_gate' (H7 Hyper-PILON)")
     parser.add_argument("--forward-fast-mode", type=str, choices=["auto", "on", "off"], default=None,
                         help="Compositional FFN execution path")
     parser.add_argument("--forward-fast-min-topk", type=int, default=None,
