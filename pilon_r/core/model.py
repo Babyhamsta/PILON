@@ -362,6 +362,8 @@ class TransformerBlock(nn.Module):
         pos_encoding: str = "learned",
         use_qk_norm: bool = False,
         hybrid_config: Optional[Dict] = None,
+        mod_capacity: float = 1.0,
+        mod_layers: Optional[List[int]] = None,
     ):
         super().__init__()
         self.layer_idx = layer_idx
@@ -425,6 +427,13 @@ class TransformerBlock(nn.Module):
 
         # Early exit gate (Phase B.5c)
         self.exit_gate = ExitGate(d_model) if enable_early_exit else None
+        # H13: Opt-in Mixture-of-Depths (MoD) FFN token skipping router
+        self.mod_capacity = float(mod_capacity)
+        self.mod_router: Optional[nn.Linear] = None
+        if self.mod_capacity < 1.0 and mod_layers is not None and layer_idx in mod_layers:
+            self.mod_router = nn.Linear(d_model, 1, bias=True)
+            nn.init.normal_(self.mod_router.weight, mean=0.0, std=0.02)
+            nn.init.zeros_(self.mod_router.bias)
         self._last_skip_count = 0
         self._last_total_count = 0
         self._cum_skip_count = 0
@@ -519,6 +528,25 @@ class TransformerBlock(nn.Module):
             full_ffn = torch.zeros_like(h_flat)
             full_ffn.index_copy_(0, compute_indices, ffn_out.to(dtype=full_ffn.dtype))
             h = full_ffn.view(B, S, D)
+        elif self.mod_router is not None and h.size(1) > 1:
+            # H13: Branchless MoD top-C FFN token skipping (0 syncs, 0 graph breaks)
+            B, S, D = h.shape
+            k_cap = max(1, min(S, int(round(S * self.mod_capacity))))
+            scores = self.mod_router(h).squeeze(-1)  # (B, S)
+            topk_vals, topk_idx = torch.topk(scores, k_cap, dim=1, sorted=False)  # (B, k_cap)
+            gather_idx = topk_idx.unsqueeze(-1).expand(-1, -1, D)
+            h_sel = torch.gather(h, dim=1, index=gather_idx)
+            ffn_result = self.ffn(h_sel)
+            if isinstance(ffn_result, dict):
+                ffn_out = ffn_result["output"]
+                self._last_aux_loss = ffn_result.get("aux_loss", 0.0)
+            else:
+                ffn_out = ffn_result
+                self._last_aux_loss = 0.0
+            gate = torch.sigmoid(topk_vals).unsqueeze(-1).to(dtype=ffn_out.dtype)
+            out_full = torch.zeros_like(h)
+            out_full.scatter_add_(1, gather_idx, (ffn_out * gate).to(dtype=out_full.dtype))
+            h = out_full
         else:
             if self.checkpoint_ffn and self.training:
                 def ffn_forward(t: torch.Tensor):
@@ -702,6 +730,8 @@ class PILONTransformer(nn.Module):
                     if getattr(config, "hybrid_mha_layers", None) is not None
                     else None
                 ),
+                mod_capacity=float(getattr(config, "mod_capacity", 1.0)),
+                mod_layers=getattr(config, "mod_layers", None),
             )
             for i in range(config.n_layers)
         ])
@@ -1795,6 +1825,8 @@ class PILONTransformer(nn.Module):
                 ffn_params += sum(p.numel() for p in layer.ffn.parameters())
             if getattr(layer, "exit_gate", None) is not None:
                 exit_gate_params += sum(p.numel() for p in layer.exit_gate.parameters())
+            if getattr(layer, "mod_router", None) is not None:
+                ffn_params += sum(p.numel() for p in layer.mod_router.parameters())
 
         counts = {
             "embedding": self.token_embedding.weight.numel() + (

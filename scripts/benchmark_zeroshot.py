@@ -384,8 +384,19 @@ def bench_inference(
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
 
+    # Derive vocab_size and pad token from model config (supports non-GPT-2 models like SmolLM2)
+    m_cfg = getattr(model, "config", None)
+    vocab_size = int(getattr(m_cfg, "vocab_size", 50257))
+    raw_eos = getattr(m_cfg, "eos_token_id", None)
+    if isinstance(raw_eos, (list, tuple)):
+        pad_id = int(raw_eos[0]) if raw_eos else vocab_size - 1
+    elif raw_eos is not None:
+        pad_id = int(raw_eos)
+    else:
+        pad_id = vocab_size - 1
+
     # 1. Prefill benchmark
-    x_pre = torch.randint(0, 50257, (prefill_bs, prefill_seq), device=device)
+    x_pre = torch.randint(0, vocab_size, (prefill_bs, prefill_seq), device=device)
     for _ in range(3):
         with autocast_ctx(amp_dtype, device):
             _ = get_logits(model, x_pre)
@@ -399,7 +410,7 @@ def bench_inference(
     prefill_tok_s = (prefill_iters * prefill_bs * prefill_seq) / pre_dt
 
     # 2. Autoregressive decode benchmark (B=1, greedy, KV/recurrent cache)
-    prompt = torch.randint(0, 50257, (1, decode_prompt_len), device=device)
+    prompt = torch.randint(0, vocab_size, (1, decode_prompt_len), device=device)
     prec_str = "bf16" if amp_dtype == torch.bfloat16 else ("fp16" if amp_dtype == torch.float16 else "fp32")
 
     def _run_gen():
@@ -418,7 +429,7 @@ def bench_inference(
                     max_new_tokens=decode_new_tokens,
                     do_sample=False,
                     use_cache=True,
-                    pad_token_id=50256,
+                    pad_token_id=pad_id,
                 )
 
     # Warmup

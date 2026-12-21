@@ -152,6 +152,10 @@ class ModelConfig:
     mtp_latent_mode: bool = False
     mtp_ce_start_frac: float = 0.9
 
+    # H13: Opt-in Mixture-of-Depths (MoD) FFN token skipping during training/prefill
+    mod_capacity: float = 1.0
+    mod_layers: Optional[List[int]] = None
+
     def get_baseline_config(self) -> "ModelConfig":
         """Return a copy with standard FFN (and matching dense attention) for baseline comparison."""
         import copy
