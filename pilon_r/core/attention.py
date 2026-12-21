@@ -53,14 +53,20 @@ class RotaryEmbedding(nn.Module):
         self.register_buffer("cos_cached", emb.cos(), persistent=False)
         self.register_buffer("sin_cached", emb.sin(), persistent=False)
 
+    def ensure_cache(self, seq_len: int, device: torch.device) -> None:
+        """Pre-populate cos/sin cache on `device` up to at least `seq_len` (CUDA-graph safe)."""
+        if seq_len <= self.cos_cached.size(0) and self.cos_cached.device == device:
+            return
+        new_len = max(int(seq_len), int(self.cos_cached.size(0)))
+        t = torch.arange(new_len, device=device, dtype=torch.float32)
+        freqs = torch.outer(t, self.inv_freq.to(device=device))
+        emb = torch.cat((freqs, freqs), dim=-1)
+        self.cos_cached = emb.cos()
+        self.sin_cached = emb.sin()
+
     def _get_cos_sin(self, total_len: int, device: torch.device, dtype: torch.dtype) -> Tuple[torch.Tensor, torch.Tensor]:
         if total_len > self.cos_cached.size(0) or self.cos_cached.device != device:
-            new_len = max(total_len, self.cos_cached.size(0))
-            t = torch.arange(new_len, device=device, dtype=torch.float32)
-            freqs = torch.outer(t, self.inv_freq.to(device=device))
-            emb = torch.cat((freqs, freqs), dim=-1)
-            self.cos_cached = emb.cos()
-            self.sin_cached = emb.sin()
+            self.ensure_cache(total_len, device)
         return self.cos_cached[:total_len].to(dtype=dtype), self.sin_cached[:total_len].to(dtype=dtype)
 
     @staticmethod
@@ -72,13 +78,18 @@ class RotaryEmbedding(nn.Module):
         self,
         q: torch.Tensor,
         k: torch.Tensor,
-        offset: int = 0,
+        offset: Union[int, torch.Tensor] = 0,
         seq_dim: int = 2,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         seq_len = q.size(seq_dim)
-        cos, sin = self._get_cos_sin(offset + seq_len, q.device, q.dtype)
-        cos = cos[offset:offset + seq_len]
-        sin = sin[offset:offset + seq_len]
+        if isinstance(offset, torch.Tensor):
+            # 1D tensor of integer positions (len == seq_len); zero host sync / CUDA-graph safe
+            cos = self.cos_cached.index_select(0, offset).to(dtype=q.dtype)
+            sin = self.sin_cached.index_select(0, offset).to(dtype=q.dtype)
+        else:
+            cos, sin = self._get_cos_sin(offset + seq_len, q.device, q.dtype)
+            cos = cos[offset:offset + seq_len]
+            sin = sin[offset:offset + seq_len]
         if seq_dim == 2:
             cos = cos.unsqueeze(0).unsqueeze(0)
             sin = sin.unsqueeze(0).unsqueeze(0)
@@ -691,6 +702,69 @@ class GatedLinearRecurrence(nn.Module):
 
         return out, final_state
 
+    def _forward_step_single(
+        self,
+        x: torch.Tensor,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        initial_state: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Pure-PyTorch exact T=1 GLA step (100% CUDA-Graph safe, zero Triton launch overhead)."""
+        B = x.size(0)
+        decay = torch.exp(-F.softplus(self.decay_proj(x)).float()).view(B, self.n_heads, 1, 1)
+        gate = torch.sigmoid(self.gate_proj(x).view(B, 1, self.n_heads, self.d_head))
+        k_g = (k * gate).squeeze(1).float()  # (B, H, D)
+        v_f = v.squeeze(1).float()           # (B, H, D)
+        q_f = q.squeeze(1).float() * (self.d_head ** -0.5)
+        new_state = initial_state.float() * decay + k_g.unsqueeze(-1) * v_f.unsqueeze(-2)
+        out = torch.einsum("bhd,bhde->bhe", q_f, new_state).to(dtype=x.dtype).unsqueeze(1)
+        return out, new_state
+
+    def forward_decode_verify(
+        self,
+        x: torch.Tensor,
+        initial_state: torch.Tensor,
+        pos_ids: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Pure-PyTorch unrolled verify pass for small fixed T (1 <= T <= 8, CUDA-Graph safe).
+
+        Returns:
+            out: (B, T, d_model)
+            states_stack: (T, B, H, D, D) fp32 snapshot after each token for O(1) rollback.
+        """
+        B, T, _ = x.shape
+        q = self.q_proj(x).view(B, T, self.n_heads, self.d_head)
+        k = self.k_proj(x).view(B, T, self.n_heads, self.d_head)
+        v = self.v_proj(x).view(B, T, self.n_heads, self.d_head)
+        if self.q_norm is not None:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+        if self.rope is not None:
+            q, k = self.rope.apply(q, k, offset=pos_ids, seq_dim=1)
+
+        decay = torch.exp(-F.softplus(self.decay_proj(x)).float())  # (B, T, H)
+        gate = torch.sigmoid(self.gate_proj(x).view(B, T, self.n_heads, self.d_head))
+        k_g = (k * gate).float()
+        v_f = v.float()
+        q_f = q.float() * (self.d_head ** -0.5)
+
+        s = initial_state.float()
+        outs = []
+        states = []
+        for t in range(T):
+            s = s * decay[:, t, :, None, None] + k_g[:, t, :, :, None] * v_f[:, t, :, None, :]
+            outs.append(torch.einsum("bhd,bhde->bhe", q_f[:, t], s))
+            states.append(s)
+
+        out = torch.stack(outs, dim=1).to(dtype=x.dtype).reshape(B, T, self.hidden_dim)
+        states_stack = torch.stack(states, dim=0)  # (T, B, H, D, D)
+        out = self.recurrence_norm(out)
+        out = out * torch.sigmoid(self.output_gate(x))
+        out = self.dropout(out)
+        out = self.out_proj(out)
+        return out, states_stack
+
     def _forward_sequential(
         self,
         x: torch.Tensor,
@@ -701,9 +775,11 @@ class GatedLinearRecurrence(nn.Module):
         valid_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Sequential/recurrent fallback for incremental generation."""
-        from fla.ops.gla import fused_recurrent_gla
-
         batch_size, seq_len, _, _ = q.shape
+        if seq_len == 1 and valid_mask is None and not self._save_verify_kvg:
+            return self._forward_step_single(x, q, k, v, initial_state)
+
+        from fla.ops.gla import fused_recurrent_gla
 
         log_decay = -F.softplus(self.decay_proj(x))
         log_decay = log_decay.unsqueeze(-1).expand(-1, -1, -1, self.d_head)
@@ -766,7 +842,7 @@ class GatedLinearRecurrence(nn.Module):
         attention_mask: Optional[torch.Tensor] = None,
         past_kv: Optional[torch.Tensor] = None,
         use_cache: bool = False,
-        past_len: int = 0,
+        past_len: Union[int, torch.Tensor] = 0,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         batch_size, seq_len, _ = x.shape
 
@@ -878,7 +954,7 @@ class CompositionalGatedRecurrence(nn.Module):
         attention_mask: Optional[torch.Tensor] = None,
         past_kv: Optional[torch.Tensor] = None,
         use_cache: bool = False,
-        past_len: int = 0,
+        past_len: Union[int, torch.Tensor] = 0,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         batch_size, seq_len, _ = x.shape
 

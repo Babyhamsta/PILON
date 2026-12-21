@@ -377,6 +377,7 @@ def bench_inference(
     decode_new_tokens: int = 128,
     decode_runs: int = 3,
     is_pilon: bool = False,
+    use_cuda_graph: bool = True,
 ) -> Dict[str, float]:
     model.eval()
     if device.startswith("cuda"):
@@ -403,7 +404,13 @@ def bench_inference(
 
     def _run_gen():
         if is_pilon:
-            _ = model.generate(prompt, max_new_tokens=decode_new_tokens, do_sample=False, precision=prec_str)
+            _ = model.generate(
+                prompt,
+                max_new_tokens=decode_new_tokens,
+                do_sample=False,
+                precision=prec_str,
+                use_cuda_graph=use_cuda_graph,
+            )
         else:
             with autocast_ctx(amp_dtype, device):
                 _ = model.generate(
@@ -466,6 +473,7 @@ def main() -> None:
     parser.add_argument("--max-seq-len", type=int, default=512)
     parser.add_argument("--precision", type=str, default="bf16", choices=["bf16", "fp16", "fp32"])
     parser.add_argument("--device", type=str, default="cuda")
+    parser.add_argument("--no-cuda-graph", action="store_true", help="Disable CUDA-graph decode for PILON")
     parser.add_argument("--output", type=str, default="outputs/h1_zeroshot_benchmark.json")
     args = parser.parse_args()
 
@@ -511,7 +519,7 @@ def main() -> None:
             print("Benchmarking PILON (unfolded)...")
             pilon_model.unfold_for_inference()
             pilon_entry["inference_unfolded"] = bench_inference(
-                pilon_model, device, amp_dtype, is_pilon=True
+                pilon_model, device, amp_dtype, is_pilon=True, use_cuda_graph=not args.no_cuda_graph
             )
 
         if args.fold != "none":
@@ -522,7 +530,9 @@ def main() -> None:
         if args.bench_infer:
             label = f"folded:{args.fold}" if args.fold != "none" else "unfolded"
             print(f"Benchmarking PILON ({label})...")
-            inf = bench_inference(pilon_model, device, amp_dtype, is_pilon=True)
+            inf = bench_inference(
+                pilon_model, device, amp_dtype, is_pilon=True, use_cuda_graph=not args.no_cuda_graph
+            )
             pilon_entry["inference"] = inf
             if args.compare_fold and "inference_unfolded" in pilon_entry:
                 u = pilon_entry["inference_unfolded"]

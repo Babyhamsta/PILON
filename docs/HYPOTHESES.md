@@ -184,6 +184,58 @@
 
 ---
 
+## Wave 2 Hypothesis Backlog (H7–H13)
+
+> **Execution order (speed-first):** `H10 → H7 → H9 → H12 → H8 → H11 → H13` so fast CUDA-graphed decode lands first and accelerates every downstream experiment.
+
+### H7: Direct Input-Conditioned Primitive Gating ("Hyper-PILON") + 10x H6 Recipe LR
+- **Branch:** `exp/h7-hyper-pilon-gating`
+- **Status:** `TODO`
+- **Idea:** Drop discrete softmax routing & load-balancing aux loss; add a tiny per-token gate $g(x_t) = \text{SiLU}(W_g x_t) \in \mathbb{R}^P$ directly into `forward_token_weighted`. Also test `10x` `expert_compositions` LR on H6 to isolate continuous signed gating vs specialized discrete experts.
+
+### H8: Recipe-Looped Adaptive Depth (Native Test-Time Compute)
+- **Branch:** `exp/h8-recipe-looped-depth`
+- **Status:** `TODO`
+- **Idea:** Loop through the *same* shared primitive bank $T \in \{1..4\}$ times per block using a *different* 48-float composition recipe per tick plus a per-token halting/routing gate (different composed weight matrix on every tick at ~0 extra VRAM).
+
+### H9: Global Shared Primitive Bank + Power-Law Heterogeneous Ranks
+- **Branch:** `exp/h9-global-powerlaw-bank`
+- **Status:** `TODO`
+- **Idea:** Replace 3 siloed band banks with one global bank shared across all layers (same/fewer params, larger operator vocabulary, 0 bank params added when upcycling) and test power-law heterogeneous ranks (`8×r64 + 16×r24 + 24×r8`).
+
+### H10: Pure-PyTorch `T=1` GLA + CUDA-Graphed Autoregressive & Speculative Decode
+- **Branch:** `exp/h10-cuda-graph-decode`
+- **Status:** `DONE (MASSIVE WIN — Merged)`
+- **Why Dense Can't Do This:** Eager Python/Triton per-token decode was launch-bound at `56.5 tok/s` vs GPT-2's `146.0 tok/s` despite folded PILON prefill already beating GPT-2 by `1.48x` (`119k` vs `80.6k tok/s`). Pure-PyTorch `T=1` GLA + CUDA Graph capture (with `autocast(..., cache_enabled=False)` captured strictly before prefill so zero temporary buffer pointers leak!) eliminates ~15 ms/tok of launch overhead, and `forward_decode_verify` gives O(1) GPU-copy state rollback for H4 speculative decoding with zero extra Triton calls.
+- **Verification:** `verify_h10.py` **`5/5 PASS`** (`T=1` GLA parity `fp32: 2.38e-07`, `bf16: out=8.91e-03, st=2.38e-07`; **`3x fp32 diff=0, 3x bf16 finite/clean`** across 8L folded, 16L folded, 8L `recipe_merge` MoE, and H4 speculative verify; cache invalidation verified), `verify_fixes.py` `17/17 PASS`, `verify_optimizations.py` `7/7 PASS`, `verify_h4.py` `11/11 PASS`, `verify_h6.py` `5/5 PASS`.
+- **Experiment Log (`outputs/h10_decode_benchmark.json`, `prompt=32`, `+128` new tokens, `bf16`, RTX 4070):**
+  | Model | Params | Eager `tok/s` | CUDA-Graph `tok/s` | `ms/tok` | Speedup vs Eager | vs GPT-2 124M (`146.0 tok/s`) | Peak VRAM |
+  |---|---:|---:|---:|---:|---:|---:|---:|
+  | **`8L_48m_folded` (static)** | `73.8M` | `56.5` | **`436.6`** | **`2.29`** | **`7.72x`** | **`2.99x` FASTER** | **`0.61 GB`** |
+  | **`16L_upcycled_folded` (H5)** | `86.4M` | `28.1` | **`240.1`** | `4.16` | **`8.54x`** | **`1.64x` FASTER** | `0.76 GB` |
+  | **`8L_recipe_moe_r16` (H6)** | `50.2M` | `36.6` | **`245.2`** | `4.08` | **`6.70x`** | **`1.68x` FASTER** | **`0.47 GB`** |
+  | `h4_mtp3` (`10` real val prompts, greedy CG vs spec CG) | `73.8M` | `50.9` *(H4)* | `439.7` greedy / `322.6` spec | `2.27` / `3.10` | `8.64x` / `6.34x` | **`3.01x` / `2.21x` FASTER** | `0.61 GB` |
+- **Takeaway & Key Note:**
+  - PILON now beats pretrained GPT-2 124M on **BOTH** prefill (**`1.48x`**, `119k` vs `80.6k`) **AND** `B=1` decode (**`2.99x`**, `436.6` vs `146.0`, and even `16L` upcycled + `8L recipe_merge` MoE beat GPT-2 by **`1.64x–1.68x`**!) at **`0.47–0.76 GB` VRAM**.
+  - On `h4_mtp3` (trained only 50M tok), `spec_cg` (`17.7%` accept, `1.53 tok/step`, `8/10` exact `bf16`) runs at `322.6 tok/s` (`0.73x` of `greedy_cg` `439.7`) because the unrolled `T=4` verify loop does 4 sequential matmul+state ticks; speculative CG only beats greedy CG once acceptance pushes `tok/step` past `~2.1` (target for **H11** / longer training).
+
+### H11: Zero-Tax Latent/JEPA MTP + Last-10% Draft Calibration
+- **Branch:** `exp/h11-latent-mtp`
+- **Status:** `TODO`
+- **Idea:** Train H4's tiny composition MTP heads (`3,360` params) to predict future hidden states $h_{t+k}$ via cosine/L2 loss in `d=512` (<1% overhead, ~65k tok/s!) and enable full-vocab CE only for the final 5–10% of steps.
+
+### H12: Hybrid 7:1 GLA + Global RoPE Attention
+- **Branch:** `exp/h12-hybrid-gla-mha`
+- **Status:** `TODO`
+- **Idea:** Keep 7/8 layers as O(1)-state GLA and make 1/8 global RoPE MHA for exact long-range associative recall (targeting the LAMBADA PPL gap while keeping KV cache 8x smaller than dense).
+
+### H13: Flagship Combination (Winning Stack + H5 Upcycling + MoD Token-Skipping Training)
+- **Branch:** `exp/h13-flagship-combo`
+- **Status:** `TODO`
+- **Idea:** Combine the verified winners from H1–H12 with Mixture-of-Depths token skipping in middle-layer FFNs during training, scaling `8L → 16L` (and beyond) on a single RTX 4070.
+
+---
+
 ## Ideas Queue (Unranked / To Promote)
 - **Offline ternary kernel / packed 1.58-bit inference** (true memory-bandwidth win on RTX 4070).
 - **Band-free global primitive bank** (let all layers share one larger bank vs 3 isolated band banks to test cross-depth reuse).

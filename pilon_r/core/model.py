@@ -701,6 +701,242 @@ class PILONTransformer(nn.Module):
             ])
 
         self._init_weights()
+        # H10: CUDA-graph caches for pure-PyTorch GLA decode & speculative verify
+        self._cg_decode_cache: Dict[Tuple, Dict[str, Any]] = {}
+        self._cg_verify_cache: Dict[Tuple, Dict[str, Any]] = {}
+
+    def clear_cuda_graph_cache(self) -> None:
+        """Drop captured decode/verify CUDA graphs (call on weight/mode changes)."""
+        self._cg_decode_cache.clear()
+        self._cg_verify_cache.clear()
+
+    def train(self, mode: bool = True):
+        if mode or mode != self.training:
+            self.clear_cuda_graph_cache()
+        return super().train(mode)
+
+    def _can_use_cuda_graph_decode(
+        self,
+        device: torch.device,
+        attention_mask: Optional[torch.Tensor],
+    ) -> bool:
+        if device.type != "cuda" or attention_mask is not None or self.config.enable_early_exit:
+            return False
+        if len(self.layers) == 0:
+            return False
+        for layer in self.layers:
+            if not isinstance(layer.attention, GatedLinearRecurrence):
+                return False
+            if isinstance(layer.ffn, MoECompositionalFFN) and getattr(layer.ffn, "dispatch_mode", "legacy") != "recipe_merge":
+                return False
+        return True
+
+    def _ensure_rope_caches(self, min_len: int, device: torch.device) -> int:
+        max_len = int(min_len)
+        for layer in self.layers:
+            rope = getattr(layer.attention, "rope", None)
+            if rope is not None:
+                rope.ensure_cache(max_len, device)
+                max_len = max(max_len, int(rope.cos_cached.size(0)))
+        return max_len
+
+    def _get_or_capture_decode_graph(
+        self,
+        batch_size: int,
+        amp_dtype: Optional[torch.dtype],
+        device: torch.device,
+        min_rope_len: int,
+    ) -> Dict[str, Any]:
+        target_rope_len = max(self.config.max_seq_len + 16, int(min_rope_len))
+        key = (batch_size, amp_dtype, str(device))
+        cached = self._cg_decode_cache.get(key)
+        if cached is not None and cached["rope_len"] >= target_rope_len:
+            return cached
+
+        rope_len = self._ensure_rope_caches(target_rope_len, device)
+        first_attn = self.layers[0].attention
+        tok_buf = torch.zeros((batch_size, 1), dtype=torch.long, device=device)
+        pos_buf = torch.zeros((1,), dtype=torch.long, device=device)
+        states_buf = [
+            torch.zeros(
+                (batch_size, layer.attention.n_heads, layer.attention.d_head, layer.attention.d_head),
+                dtype=torch.float32,
+                device=device,
+            )
+            for layer in self.layers
+        ]
+
+        from contextlib import nullcontext
+        autocast_ctx = (
+            torch.autocast("cuda", dtype=amp_dtype, cache_enabled=False)
+            if amp_dtype is not None
+            else nullcontext()
+        )
+
+        def _step_fn() -> torch.Tensor:
+            with autocast_ctx:
+                h = self.token_embedding(tok_buf)
+                if self.position_embedding is not None:
+                    h = h + self.position_embedding(pos_buf).unsqueeze(0)
+                for i, layer in enumerate(self.layers):
+                    attn_out, new_state = layer.attention(
+                        layer.norm1(h),
+                        past_kv=states_buf[i],
+                        use_cache=True,
+                        past_len=pos_buf,
+                    )
+                    states_buf[i].copy_(new_state)
+                    h = h + attn_out
+                    ffn_res = layer.ffn(layer.norm2(h))
+                    h = h + (ffn_res["output"] if isinstance(ffn_res, dict) else ffn_res)
+                h = self.final_norm(h)
+                return self.lm_head(h)[:, 0, :]
+
+        with torch.no_grad(), torch.autocast("cuda", enabled=False):
+            s = torch.cuda.Stream(device=device)
+            s.wait_stream(torch.cuda.current_stream(device))
+            with torch.cuda.stream(s):
+                for _ in range(3):
+                    logits_buf = _step_fn()
+            torch.cuda.current_stream(device).wait_stream(s)
+
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                logits_buf = _step_fn()
+            torch.cuda.synchronize(device)
+
+        entry = {
+            "graph": g,
+            "tok_buf": tok_buf,
+            "pos_buf": pos_buf,
+            "states_buf": states_buf,
+            "logits_buf": logits_buf,
+            "rope_len": rope_len,
+        }
+        self._cg_decode_cache[key] = entry
+        return entry
+
+    def _get_or_capture_verify_graph(
+        self,
+        batch_size: int,
+        k_cand: int,
+        amp_dtype: Optional[torch.dtype],
+        device: torch.device,
+        min_rope_len: int,
+        m_draft: int = 0,
+    ) -> Dict[str, Any]:
+        target_rope_len = max(self.config.max_seq_len + 16, int(min_rope_len))
+        key = (batch_size, int(k_cand), int(m_draft), amp_dtype, str(device))
+        cached = self._cg_verify_cache.get(key)
+        if cached is not None and cached["rope_len"] >= target_rope_len:
+            return cached
+
+        rope_len = self._ensure_rope_caches(target_rope_len, device)
+        cand_buf = torch.zeros((batch_size, k_cand), dtype=torch.long, device=device)
+        pos_buf = torch.arange(k_cand, dtype=torch.long, device=device)
+        states_buf = [
+            torch.zeros(
+                (batch_size, layer.attention.n_heads, layer.attention.d_head, layer.attention.d_head),
+                dtype=torch.float32,
+                device=device,
+            )
+            for layer in self.layers
+        ]
+        saved_states_buf = [
+            torch.zeros(
+                (k_cand, batch_size, layer.attention.n_heads, layer.attention.d_head, layer.attention.d_head),
+                dtype=torch.float32,
+                device=device,
+            )
+            for layer in self.layers
+        ]
+
+        from contextlib import nullcontext
+        autocast_ctx = (
+            torch.autocast("cuda", dtype=amp_dtype, cache_enabled=False)
+            if amp_dtype is not None
+            else nullcontext()
+        )
+
+        def _verify_fn() -> Tuple[torch.Tensor, torch.Tensor]:
+            with autocast_ctx:
+                h = self.token_embedding(cand_buf)
+                if self.position_embedding is not None:
+                    h = h + self.position_embedding(pos_buf).unsqueeze(0)
+                for i, layer in enumerate(self.layers):
+                    attn_out, st_stack = layer.attention.forward_decode_verify(
+                        layer.norm1(h),
+                        states_buf[i],
+                        pos_buf,
+                    )
+                    saved_states_buf[i].copy_(st_stack)
+                    h = h + attn_out
+                    ffn_res = layer.ffn(layer.norm2(h))
+                    h = h + (ffn_res["output"] if isinstance(ffn_res, dict) else ffn_res)
+                h_final = self.final_norm(h)
+                logits = self.lm_head(h_final)
+                return logits, h_final
+
+        draft_graph = None
+        h_draft_buf = None
+        draft_toks_buf = None
+
+        with torch.no_grad(), torch.autocast("cuda", enabled=False):
+            s = torch.cuda.Stream(device=device)
+            s.wait_stream(torch.cuda.current_stream(device))
+            with torch.cuda.stream(s):
+                for _ in range(3):
+                    logits_buf, hidden_buf = _verify_fn()
+            torch.cuda.current_stream(device).wait_stream(s)
+
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                logits_buf, hidden_buf = _verify_fn()
+            torch.cuda.synchronize(device)
+
+            if m_draft > 0 and self.mtp_heads is not None and len(self.mtp_heads) >= m_draft:
+                h_draft_buf = torch.zeros(
+                    (batch_size, 1, self.config.d_model),
+                    dtype=hidden_buf.dtype,
+                    device=device,
+                )
+
+                def _draft_fn() -> torch.Tensor:
+                    with autocast_ctx:
+                        h_m = h_draft_buf
+                        toks = []
+                        for hi in range(m_draft):
+                            h_m = self.mtp_heads[hi](h_m)
+                            toks.append(self.lm_head(h_m[:, -1, :]).argmax(dim=-1, keepdim=True))
+                        return torch.cat(toks, dim=1)
+
+                s2 = torch.cuda.Stream(device=device)
+                s2.wait_stream(torch.cuda.current_stream(device))
+                with torch.cuda.stream(s2):
+                    for _ in range(3):
+                        draft_toks_buf = _draft_fn()
+                torch.cuda.current_stream(device).wait_stream(s2)
+
+                draft_graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(draft_graph):
+                    draft_toks_buf = _draft_fn()
+                torch.cuda.synchronize(device)
+
+        entry = {
+            "graph": g,
+            "cand_buf": cand_buf,
+            "pos_buf": pos_buf,
+            "states_buf": states_buf,
+            "saved_states_buf": saved_states_buf,
+            "logits_buf": logits_buf,
+            "hidden_buf": hidden_buf,
+            "rope_len": rope_len,
+            "draft_graph": draft_graph,
+            "h_draft_buf": h_draft_buf,
+            "draft_toks_buf": draft_toks_buf,
+        }
+        self._cg_verify_cache[key] = entry
+        return entry
 
     def _init_weights(self):
         """Initialize weights."""
@@ -858,7 +1094,8 @@ class PILONTransformer(nn.Module):
         top_k: Optional[int] = None,
         top_p: Optional[float] = None,
         do_sample: bool = True,
-        precision: Optional[str] = None
+        precision: Optional[str] = None,
+        use_cuda_graph: bool = True,
     ) -> torch.Tensor:
         """
         Generate text autoregressively.
@@ -913,6 +1150,71 @@ class PILONTransformer(nn.Module):
         uses_recurrence = self._attn_uses_recurrence
         recurrence_step = 0  # Track position offset for recurrence models
         self.reset_early_exit_metrics()
+
+        def _select_next_token(logits_in: torch.Tensor) -> torch.Tensor:
+            logits = logits_in
+            if temperature > 0 and temperature != 1.0:
+                logits = logits / temperature
+            if top_k is not None:
+                v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
+                logits[logits < v[:, [-1]]] = float("-inf")
+            if top_p is not None:
+                sorted_logits, sorted_indices = torch.sort(logits, descending=True)
+                cumulative_probs = torch.cumsum(F.softmax(sorted_logits, dim=-1), dim=-1)
+                sorted_indices_to_remove = cumulative_probs > top_p
+                sorted_indices_to_remove[:, 1:] = sorted_indices_to_remove[:, :-1].clone()
+                sorted_indices_to_remove[:, 0] = 0
+                indices_to_remove = sorted_indices_to_remove.scatter(1, sorted_indices, sorted_indices_to_remove)
+                logits[indices_to_remove] = float("-inf")
+            if do_sample and temperature > 0:
+                probs = F.softmax(logits, dim=-1)
+                return torch.multinomial(probs, num_samples=1)
+            return torch.argmax(logits, dim=-1, keepdim=True)
+
+        # H10: CUDA-Graphed pure-PyTorch GLA decode path (10x+ faster B=1 decode)
+        can_cg = (
+            use_cuda_graph
+            and max_new_tokens > 0
+            and self._can_use_cuda_graph_decode(device, attention_mask)
+            and (
+                self.position_embedding is None
+                or min(input_ids.size(1), self.config.max_seq_len) + max_new_tokens <= self.config.max_seq_len
+            )
+        )
+        if can_cg:
+            B = input_ids.size(0)
+            prompt = input_ids[:, -self.config.max_seq_len:] if input_ids.size(1) > self.config.max_seq_len else input_ids
+            start_pos = prompt.size(1)
+            # Capture BEFORE outer autocast & BEFORE prefill so no autocast cache
+            # pointers leak into the graph and RoPE cos/sin buffers stay aligned.
+            cg = None
+            if max_new_tokens > 1:
+                cg = self._get_or_capture_decode_graph(B, amp_dtype, device, start_pos + max_new_tokens + 4)
+
+            with torch.no_grad(), autocast_ctx:
+                pre_out = self.forward(prompt, use_cache=True)
+                logits_0 = pre_out["logits"][:, -1, :]
+                past_kv = pre_out["past_key_values"]
+                generated = torch.empty((B, max_new_tokens), dtype=torch.long, device=device)
+                next_tok = _select_next_token(logits_0.clone() if (top_k is not None or top_p is not None) else logits_0)
+                generated[:, 0] = next_tok[:, 0]
+
+                if cg is not None:
+                    for i, st in enumerate(past_kv):
+                        cg["states_buf"][i].copy_(st.to(dtype=torch.float32))
+                    pos_range = torch.arange(start_pos, start_pos + max_new_tokens - 1, device=device, dtype=torch.long)
+                    need_clone = (top_k is not None) or (top_p is not None)
+                    for step_i in range(max_new_tokens - 1):
+                        cg["tok_buf"].copy_(next_tok)
+                        cg["pos_buf"].copy_(pos_range[step_i : step_i + 1])
+                        cg["graph"].replay()
+                        l_buf = cg["logits_buf"].clone() if need_clone else cg["logits_buf"]
+                        next_tok = _select_next_token(l_buf)
+                        generated[:, step_i + 1] = next_tok[:, 0]
+
+            if was_training:
+                self.train()
+            return torch.cat([input_ids, generated], dim=1)
 
         with torch.inference_mode(), autocast_ctx:
             for _ in range(max_new_tokens):
@@ -989,13 +1291,13 @@ class PILONTransformer(nn.Module):
 
         return input_ids
 
-    @torch.inference_mode()
     def generate_speculative(
         self,
         input_ids: torch.Tensor,
         max_new_tokens: int = 128,
         n_draft: Optional[int] = None,
         precision: Optional[str] = None,
+        use_cuda_graph: bool = True,
     ) -> Tuple[torch.Tensor, Dict[str, Any]]:
         """Lossless greedy elastic self-speculative decoding using composition-only MTP heads (H4).
 
@@ -1035,104 +1337,179 @@ class PILONTransformer(nn.Module):
         total_drafted = 0
         total_accepted = 0
 
+        can_cg_spec = (
+            use_cuda_graph
+            and m_draft > 0
+            and max_new_tokens > 0
+            and self._can_use_cuda_graph_decode(device, None)
+            and (
+                self.position_embedding is None
+                or input_ids.size(1) + max_new_tokens + m_draft <= self.config.max_seq_len
+            )
+        )
+
         try:
-            with autocast_ctx:
+            # Capture verify + draft graphs BEFORE outer autocast & BEFORE prefill
+            cg_ver = None
+            k_cand_fixed = 1 + m_draft
+            if can_cg_spec:
+                need_rope = input_ids.size(1) + max_new_tokens + k_cand_fixed + 4
+                cg_ver = self._get_or_capture_verify_graph(
+                    1, k_cand_fixed, amp_dtype, device, need_rope, m_draft=m_draft
+                )
+
+            with torch.no_grad(), autocast_ctx:
                 pre_out = self.forward(input_ids, use_cache=True, return_hidden=True)
                 past_kv = pre_out["past_key_values"]
                 h_last = pre_out["hidden_states"][:, -1:, :]
                 tok_0 = pre_out["logits"][:, -1, :].argmax(dim=-1, keepdim=True)
                 cur_pos = input_ids.size(1)
 
-                while generated < max_new_tokens:
-                    rem = max_new_tokens - generated
-                    if rem <= 1 or m_draft <= 0:
-                        input_ids = torch.cat([input_ids, tok_0], dim=1)
-                        generated += 1
-                        cur_pos += 1
-                        if generated >= max_new_tokens:
+                if cg_ver is not None:
+                    for i, st in enumerate(past_kv):
+                        cg_ver["states_buf"][i].copy_(st.to(dtype=torch.float32))
+                    emitted_chunks = []
+                    pos_base = torch.arange(k_cand_fixed, device=device, dtype=torch.long)
+                    use_draft_graph = cg_ver["draft_graph"] is not None
+
+                    while generated < max_new_tokens:
+                        rem = max_new_tokens - generated
+                        if rem <= 1:
+                            emitted_chunks.append(tok_0.clone())
+                            generated += 1
+                            cur_pos += 1
                             break
-                        step_out = self.forward(
-                            tok_0,
-                            past_key_values=past_kv,
-                            use_cache=True,
-                            past_len_override=(cur_pos - 1) if uses_recurrence else None,
-                            return_hidden=True,
-                        )
-                        past_kv = step_out["past_key_values"]
-                        h_last = step_out["hidden_states"][:, -1:, :]
-                        tok_0 = step_out["logits"][:, -1, :].argmax(dim=-1, keepdim=True)
+
+                        if use_draft_graph:
+                            cg_ver["h_draft_buf"].copy_(h_last.to(dtype=cg_ver["h_draft_buf"].dtype))
+                            cg_ver["draft_graph"].replay()
+                            cand = torch.cat([tok_0, cg_ver["draft_toks_buf"]], dim=1)
+                        else:
+                            drafts = []
+                            h_m = h_last
+                            for hi in range(m_draft):
+                                h_m = self.mtp_heads[hi](h_m)
+                                drafts.append(self.lm_head(h_m[:, -1, :]).argmax(dim=-1, keepdim=True))
+                            cand = torch.cat([tok_0] + drafts, dim=1)  # (1, 1 + m_draft)
+
+                        cg_ver["cand_buf"].copy_(cand)
+                        cg_ver["pos_buf"].copy_(pos_base + cur_pos)
+                        cg_ver["graph"].replay()
+
+                        ver_preds = cg_ver["logits_buf"].argmax(dim=-1)  # (1, k_cand_fixed)
+                        ver_hidden = cg_ver["hidden_buf"]  # (1, k_cand_fixed, D)
+
+                        k_eff = min(m_draft, rem - 1)
+                        n_accept = 0
+                        while n_accept < k_eff and int(ver_preds[0, n_accept].item()) == int(cand[0, n_accept + 1].item()):
+                            n_accept += 1
+
+                        n_emit = 1 + n_accept
+                        emitted_chunks.append(cand[:, :n_emit].clone())
+                        generated += n_emit
+                        cur_pos += n_emit
                         verify_steps += 1
-                        continue
+                        total_drafted += k_eff
+                        total_accepted += n_accept
 
-                    k_draft = min(m_draft, rem - 1)
-                    drafts = []
-                    h_m = h_last
-                    for hi in range(k_draft):
-                        h_m = self.mtp_heads[hi](h_m)
-                        drafts.append(self.lm_head(h_m[:, -1, :]).argmax(dim=-1, keepdim=True))
-                    cand = torch.cat([tok_0] + drafts, dim=1)  # (1, 1 + k_draft)
-                    k_cand = cand.size(1)
+                        tok_0 = ver_preds[:, n_accept : n_accept + 1].clone()
+                        h_last = ver_hidden[:, n_accept : n_accept + 1, :].clone()
+                        for i in range(len(self.layers)):
+                            cg_ver["states_buf"][i].copy_(cg_ver["saved_states_buf"][i][n_accept])
 
-                    prev_kv = list(past_kv)
-                    base_k_len = None
-                    for c in prev_kv:
-                        if isinstance(c, tuple):
-                            base_k_len = c[0].size(2)
-                            break
+                    if emitted_chunks:
+                        input_ids = torch.cat([input_ids] + emitted_chunks, dim=1)
+                else:
+                    while generated < max_new_tokens:
+                        rem = max_new_tokens - generated
+                        if rem <= 1 or m_draft <= 0:
+                            input_ids = torch.cat([input_ids, tok_0], dim=1)
+                            generated += 1
+                            cur_pos += 1
+                            if generated >= max_new_tokens:
+                                break
+                            step_out = self.forward(
+                                tok_0,
+                                past_key_values=past_kv,
+                                use_cache=True,
+                                past_len_override=(cur_pos - 1) if uses_recurrence else None,
+                                return_hidden=True,
+                            )
+                            past_kv = step_out["past_key_values"]
+                            h_last = step_out["hidden_states"][:, -1:, :]
+                            tok_0 = step_out["logits"][:, -1, :].argmax(dim=-1, keepdim=True)
+                            verify_steps += 1
+                            continue
 
-                    for layer in self.layers:
-                        if hasattr(layer.attention, "_save_verify_kvg"):
-                            layer.attention._save_verify_kvg = True
-                    try:
-                        ver_out = self.forward(
-                            cand,
-                            past_key_values=past_kv,
-                            use_cache=True,
-                            past_len_override=cur_pos if uses_recurrence else None,
-                            return_hidden=True,
-                        )
-                    finally:
+                        k_draft = min(m_draft, rem - 1)
+                        drafts = []
+                        h_m = h_last
+                        for hi in range(k_draft):
+                            h_m = self.mtp_heads[hi](h_m)
+                            drafts.append(self.lm_head(h_m[:, -1, :]).argmax(dim=-1, keepdim=True))
+                        cand = torch.cat([tok_0] + drafts, dim=1)  # (1, 1 + k_draft)
+                        k_cand = cand.size(1)
+
+                        prev_kv = list(past_kv)
+                        base_k_len = None
+                        for c in prev_kv:
+                            if isinstance(c, tuple):
+                                base_k_len = c[0].size(2)
+                                break
+
                         for layer in self.layers:
                             if hasattr(layer.attention, "_save_verify_kvg"):
-                                layer.attention._save_verify_kvg = False
+                                layer.attention._save_verify_kvg = True
+                        try:
+                            ver_out = self.forward(
+                                cand,
+                                past_key_values=past_kv,
+                                use_cache=True,
+                                past_len_override=cur_pos if uses_recurrence else None,
+                                return_hidden=True,
+                            )
+                        finally:
+                            for layer in self.layers:
+                                if hasattr(layer.attention, "_save_verify_kvg"):
+                                    layer.attention._save_verify_kvg = False
 
-                    new_kv = ver_out["past_key_values"]
-                    ver_preds = ver_out["logits"].argmax(dim=-1)  # (1, k_cand)
-                    ver_hidden = ver_out["hidden_states"]  # (1, k_cand, D)
+                        new_kv = ver_out["past_key_values"]
+                        ver_preds = ver_out["logits"].argmax(dim=-1)  # (1, k_cand)
+                        ver_hidden = ver_out["hidden_states"]  # (1, k_cand, D)
 
-                    # Longest matching prefix: ver_preds[0, j] predicts cand[0, j+1]
-                    n_accept = 0
-                    while n_accept < k_draft and int(ver_preds[0, n_accept].item()) == int(cand[0, n_accept + 1].item()):
-                        n_accept += 1
+                        # Longest matching prefix: ver_preds[0, j] predicts cand[0, j+1]
+                        n_accept = 0
+                        while n_accept < k_draft and int(ver_preds[0, n_accept].item()) == int(cand[0, n_accept + 1].item()):
+                            n_accept += 1
 
-                    n_emit = 1 + n_accept
-                    emitted = cand[:, :n_emit]
-                    input_ids = torch.cat([input_ids, emitted], dim=1)
-                    generated += n_emit
-                    cur_pos += n_emit
-                    verify_steps += 1
-                    total_drafted += k_draft
-                    total_accepted += n_accept
+                        n_emit = 1 + n_accept
+                        emitted = cand[:, :n_emit]
+                        input_ids = torch.cat([input_ids, emitted], dim=1)
+                        generated += n_emit
+                        cur_pos += n_emit
+                        verify_steps += 1
+                        total_drafted += k_draft
+                        total_accepted += n_accept
 
-                    next_tok_0 = ver_preds[:, n_accept : n_accept + 1]
-                    next_h_last = ver_hidden[:, n_accept : n_accept + 1, :]
+                        next_tok_0 = ver_preds[:, n_accept : n_accept + 1]
+                        next_h_last = ver_hidden[:, n_accept : n_accept + 1, :]
 
-                    if n_accept == k_draft:
-                        past_kv = new_kv
-                    else:
-                        rolled = []
-                        for i, c in enumerate(prev_kv):
-                            if isinstance(c, tuple):
-                                keep = base_k_len + n_emit
-                                rolled.append((new_kv[i][0][:, :, :keep, :], new_kv[i][1][:, :, :keep, :]))
-                            elif hasattr(self.layers[i].attention, "advance_state_subset"):
-                                rolled.append(self.layers[i].attention.advance_state_subset(c, n_emit))
-                            else:
-                                rolled.append(new_kv[i])
-                        past_kv = rolled
+                        if n_accept == k_draft:
+                            past_kv = new_kv
+                        else:
+                            rolled = []
+                            for i, c in enumerate(prev_kv):
+                                if isinstance(c, tuple):
+                                    keep = base_k_len + n_emit
+                                    rolled.append((new_kv[i][0][:, :, :keep, :], new_kv[i][1][:, :, :keep, :]))
+                                elif hasattr(self.layers[i].attention, "advance_state_subset"):
+                                    rolled.append(self.layers[i].attention.advance_state_subset(c, n_emit))
+                                else:
+                                    rolled.append(new_kv[i])
+                            past_kv = rolled
 
-                    tok_0 = next_tok_0
-                    h_last = next_h_last
+                        tok_0 = next_tok_0
+                        h_last = next_h_last
         finally:
             for layer in self.layers:
                 if hasattr(layer.attention, "_save_verify_kvg"):
@@ -1273,6 +1650,7 @@ class PILONTransformer(nn.Module):
 
     def fold_for_inference(self, mode: str = "auto") -> int:
         """Offline-fold static compositional FFN layers (and MTP heads) for fast inference."""
+        self.clear_cuda_graph_cache()
         self.eval()
         n_folded = 0
         for layer in self.layers:
@@ -1286,6 +1664,7 @@ class PILONTransformer(nn.Module):
 
     def unfold_for_inference(self) -> None:
         """Clear offline-folded inference weights from all FFN layers (and MTP heads)."""
+        self.clear_cuda_graph_cache()
         for layer in self.layers:
             if hasattr(layer.ffn, "unfold_for_inference"):
                 layer.ffn.unfold_for_inference()
