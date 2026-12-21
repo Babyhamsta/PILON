@@ -208,9 +208,18 @@
   - **`H7-B` (`50.6M`, `-31.5%` params)** beats `73.8M` static at **`62.1k tok/s` train**, **`2.88 GB` VRAM**, and **`254.9 tok/s` CG decode (`1.75x` faster than GPT-2 124M!)**.
 
 ### H8: Recipe-Looped Adaptive Depth (Native Test-Time Compute)
-- **Branch:** `exp/h8-recipe-looped-depth`
-- **Status:** `TODO`
-- **Idea:** Loop through the *same* shared primitive bank $T \in \{1..4\}$ times per block using a *different* 48-float composition recipe per tick plus a per-token halting/routing gate (different composed weight matrix on every tick at ~0 extra VRAM).
+- **Branch:** `exp/h8-recipe-looped-depth` *(archived, not merged)*
+- **Status:** `DONE (Negative at 48M/50M — Archived on exp/h8-recipe-looped-depth)`
+- **Why Tested:** Loop through the *same* shared primitive bank $T=2$ times per block using a distinct per-tick composition recipe (or tiny per-tick `HyperCompositionalFFN` gate) + per-token sigmoid refinement gate (`0` extra bank params!).
+- **Verification:** `verify_h8.py` **`4/4 PASS`** (`0` extra bank params, `static_T2_delta=+1,604`, `0` graph breaks, `no_act_quant` fold parity `1.68e-05`, `3x fp32 diff=0, 3x bf16 clean` CG decode), `verify_fixes.py` `17/17 PASS`, `verify_optimizations.py` `7/7 PASS`.
+- **Experiment Log (50M tokens, `1,525` steps, `seed=42`, `data/fineweb-edu-bin`, Hybrid 7:1 `mha=[5]`, `--no-phase-lr-decay`, `bf16`, RTX 4070):**
+  | Run | Params | Wall Clock | Steady tok/s | Peak VRAM | Step 500 | Step 1,000 | Final Step 1,524 `val_loss / PPL` | HellaSwag (`acc_norm`/raw) | ARC-Easy (`acc_norm`/raw) | PIQA (`acc_norm`/raw) | LAMBADA (`ppl`) | Prefill / CG Decode (`VRAM`) |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+  | *(Ref: H12-A `static T=1`)* | `73.2M` | **`13.4m`** | **`~67.5k`** | **`3.02 GB`** | `5.7961 / 329.01` | `5.1100 / 165.67` | **`4.9038 / 134.81`** | `28.5% / 30.5%` | `32.5% / 32.0%` | `47.5% / 56.0%` | **`99,662.2`** | **`113.4k / 436.1`** (`0.67 GB`) |
+  | `h8_loop2_static_adapt` (`T=2`) | `73.2M` | `18.9m` | `~53.0k` | `3.75 GB` | `5.8077 / 332.86` | `5.1142 / 166.37` | `4.9077 / 135.33` (`+0.004`) | `29.0% / 31.0%` | `32.5% / 29.5%` | `51.0% / 54.5%` | `108,810.0` | `68.4k / 322.9` (`0.73 GB`) |
+  | *(Ref: H12-B `hyper T=1`)* | `73.6M` | **`20.5m`** | **`~41.0k`** | **`3.79 GB`** | **`5.7400 / 311.06`** | **`5.0169 / 150.95`** | **`4.7825 / 119.40`** | `32.0% / 30.0%` | **`33.0% / 33.0%`** | **`50.0% / 55.0%`** | `87,409.9` | **`59.7k / 118.2`** (`0.61 GB`) |
+  | `h8_loop2_hyper_adapt` (`T=2`) | `74.0M` | `33.6m` | `~26.0k` | `5.33 GB` | `5.7636 / 318.50` | `5.0311 / 153.10` | `4.7963 / 121.06` (`+0.014`) | **`33.5% / 31.5%`** | `30.0% / 32.5%` | `49.0% / 53.5%` | **`85,097.5`** | `13.6k / 64.7` (`0.61 GB`) |
+- **Takeaway:** Looping FFN ticks *without* inserting an attention/recurrence step between them hurts **both** speed (`-21%` to `-37%` train, `-26%` to `-45%` CG decode) **and** val loss (`+0.004` static, `+0.014` hyper) while raising VRAM (`+0.73–1.54 GB`). **H5 depth upcycling** (adding full Attention+FFN blocks over the same banks) and **H12 Hybrid 7:1** are strictly superior, so H8 code is archived on `exp/h8-recipe-looped-depth` and not merged into `main`.
 
 ### H9: Global Shared Primitive Bank + Power-Law Heterogeneous Ranks
 - **Branch:** `exp/h9-global-powerlaw-bank`
