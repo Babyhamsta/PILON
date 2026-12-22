@@ -350,6 +350,32 @@
   - Spectrum probe (`outputs/h15_qwen35_spectrum.json`, `8.8s`): **`92.3%` (`20.03 GB`)** is the 256 MoE experts (`1.68 GB` non-expert). Zero-training weight-only SVD/Tucker/shared-bank compression has high error (`rel_rmse=0.55–0.69` at `1.74x–2.53x`), showing these compact (`512×2048`) experts are nearly orthogonal across experts — fitting `qwen3.6:35b-a3b` cleanly in 12 GB VRAM requires either **2-bit/IQ2 quantization** (no rank truncation), **RAM-tiered dynamic expert caching**, or **post-conversion distillation**.
 - **Bug Fix Included:** Fixed hardcoded `50257` vocab ID in `scripts/benchmark_zeroshot.py::_check_fold_parity()` (now uses `model.config.vocab_size`) so SmolLM2/Llama checkpoints evaluate cleanly.
 
+### H16: Hadamard-PILON (Multiplicative Full-Rank Procedural Weights + Exact `R×R` Algebraic Decode)
+- **Branch:** `docs/h16-hadamard-pilon` *(docs-only archive; all benchmarks run via Fail-Fast Gate 1/2/2b scripts)*
+- **Status:** `DONE (MIXED — Beat Additive-PILON & Optimal SVD + 3.6x–18.9x Decode, Lost vs Direct Dense From Scratch)`
+- **Core Idea:** Replace additive low-rank `A @ B` (trapped at rank `≤ r`) with elementwise multiplicative Hadamard composition `(A₁ @ B₁) ⊙ (A₂ @ B₂)` (full rank up to `r²`) and decode without materializing `M×K` matrices using the exact algebraic shortcut:
+  `C = B₁ @ diag(x) @ B₂ᵀ`, `y = ((A₁ @ C) ⊙ A₂) · 1` (`O(R²(M + K))` ops, zero approximation!).
+- **Gate 1A — Matched-Parameter Capacity (`outputs/h16_gate1_hadamard.json`):** Beat global-optimum SVD (`r_add = 2 × r_had`) on **every real weight matrix** tested:
+  - `gpt2_h0_c_fc` (`4.80x`): SVD `0.7589` (`er=128`) → Hadamard **`0.6635`** (`er=757`, **`-12.6%` error**)
+  - `gpt2_h5_c_fc` (`4.80x`): SVD `0.7403` (`er=128`) → Hadamard **`0.6988`** (`er=767`, **`-5.6%` error**)
+  - `gpt2_h11_c_fc` (`4.80x`): SVD `0.7353` (`er=128`) → Hadamard **`0.6968`** (`er=765`, **`-5.2%` error**)
+  - `qwen36_blk0_exp0_gate` (`3.20x`): SVD `0.3945` (`er=128`) → `Had+Add` **`0.3102`** (**`er=232/232` full rank, `-21.4%` error**)
+  - Synthetic `blockdiag_32x32` (`4.00x`): SVD `0.7887` → Hadamard **`0.0024`** (**`-99.7%` error**); `mult_r16x16` (`8.00x`): **`-87.7%` error**
+- **Gate 1B v2 — `B=1` CUDA-Graph Decode Speed (`outputs/h16_gate1b_v2.json`, RTX 4070 `bf16`, `rel_err=0.0040–0.0044`):**
+  - Naive Triton tile-synthesis kernel was `0.61x–0.68x` vs Dense (`O(M·K·R)` flops); exact `R×R` algebraic shortcut flipped it to **`3.63x–18.92x` faster than Dense `bf16`** at **`8x–64x` less VRAM**:
+    - `4096×4096`: `R=32` `1.00 MB (32.0x)` `10.8 µs` (**`7.27x`** vs `78.3 µs`); `R=64` `2.00 MB (16.0x)` `18.9 µs` (**`4.15x`**); `R=128` `4.00 MB (8.0x)` `21.6 µs` (**`3.63x`**)
+    - `11008×4096`: `R=32` `1.84 MB (46.6x)` `17.2 µs` (**`11.73x`** vs `201.7 µs`); `R=64` `3.69 MB (23.3x)` `26.4 µs` (**`7.65x`**); `R=128` `7.38 MB (11.7x)` `30.8 µs` (**`6.55x`**)
+    - `8192×8192`: `R=32` `2.00 MB (64.0x)` `15.5 µs` (**`18.92x`** vs `293.9 µs`); `R=64` `4.00 MB (32.0x)` `22.1 µs` (**`13.30x`**); `R=128` `8.00 MB (16.0x)` `36.6 µs` (**`8.02x`**)
+  - Prefill/training (`T=2048`): synthesizing `W` adds **`+25.0%` to `+46.1%`** overhead vs Dense `bf16`.
+- **Gate 2 — 4L RoPE Micro-LLM (`d=384, 6.0M tok`, `outputs/h16_gate2_race.json`):**
+  - Beat `2_additive_lr` (`6.2420 / ppl=513.9` vs `6.2780 / ppl=532.7`, **`-0.0360` loss**, learned full **`eff_rank=384` vs `76`**, `98.0k` tok/s); `4_shared_hadamard_pilon` also beat Additive LR (`6.2702`, `103.6k` tok/s, `er=384`). Note: `0_wide_dense_4x` (`6.2195`) and `1_matched_dense` (`6.2245`) were only `0.005` apart (embedding-dominated).
+- **Gate 2b — Frozen GPT-2 12L Trunk (`2.5M tok`, ceiling `3.4357`) + `16,384` Fact Recall (`outputs/h16_gate2b_proofs.json`):**
+  - Proof 1: `1_matched_dense` (`27.0 MB`) **`5.6354`** (`55.6k tok/s`) > `0_wide_dense_4x` (`108.0 MB`) `5.7060` > **`3_hadamard_unit`** (`26.7 MB`) **`5.8238`** (`er=767`, `40.5k tok/s`) > `2_additive_lr` (`26.9 MB`) `5.8563` (`er=153`, `48.9k`) > `4_hadamard_2bit` (`3.3 MB`, `32x` smaller) `6.0979` (`er=201`).
+  - Proof 2 (`4,096 × 4` facts → `256` classes): Dense/Add/Hadamard all **`99.98–100.00%` recall**, while `4_hadamard_2bit` (`0.12 MB`, `32x` smaller) dropped to **`15.48%` recall** (`ce=4.0437`).
+- **Takeaway:** **Do not replace direct Dense FFNs when training from scratch** (4-factor product has harder optimization conditioning than direct `W`, and stacking 4x factorization + 2-bit starves exact memorization). Keep H16 archived as a proven **post-training high-rank compression + `R×R` fast decode** technique.
+
+*(Subsequent clean-slate non-dense / non-PILON research moved to `C:\Users\Admin\Desktop\AI_Research` to keep `PILON-R` focused.)*
+
 ---
 
 ## Ideas Queue (Unranked / To Promote)
